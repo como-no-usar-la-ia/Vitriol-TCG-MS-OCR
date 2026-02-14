@@ -29,7 +29,7 @@ class OCRTextCandidate(BaseModel):
 
     text: str = Field(..., description="Extracted text")
     confidence: float = Field(..., ge=0.0, le=1.0, description="Confidence score (0-1)")
-    bbox: list[float] | None = Field(None, description="Bounding box [x1, y1, x2, y2]")
+    bbox: list[list[float]] | None = Field(None, description="Bounding box polygon [[x1,y1], [x2,y2], [x3,y3], [x4,y4]]")
 
 
 class OCRResponse(BaseModel):

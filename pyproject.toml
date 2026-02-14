@@ -35,6 +35,7 @@ dev = [
     "mypy>=1.6.0",
     "types-click",
     "httpx>=0.25.0",
+    "pillow>=10.0.0",
 ]
 
 [project.scripts]
