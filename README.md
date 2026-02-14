@@ -4,10 +4,15 @@ Card image text extraction service for Multi-TCG using RapidOCR.
 
 ## Status
 
-**Last Updated:** 2026-02-13
+**Last Updated:** 2026-02-14
 **Tests:** 28/28 passing (100%)
 - 22 unit tests
 - 6 integration tests with synthetic images
+
+**Pending Improvements:**
+- Set identification from card bottom region
+- Collector number extraction for exact card matching
+- Multi-region extraction (top + bottom)
 
 ## Features
 
@@ -110,6 +115,90 @@ pytest tests/test_ocr_real_photos.py -v
 ```
 
 ## Known Limitations
+
+### Set Identification from Card Bottom (NOT IMPLEMENTED)
+
+**Opportunity:** Most TCG cards have a bottom section with:
+- Set symbol (e.g., MTG expansion symbol)
+- Collector number (e.g., "001/275")
+- Language code (e.g., "EN", "ES")
+- Legal text and copyright
+- Rarity indicator (sometimes)
+
+**Current Limitation:** The OCR only extracts the card name from the top 25% of the card. When multiple versions of a card exist (e.g., Lightning Bolt has 69+ printings), the user must manually select the correct version.
+
+**Proposed Improvements:**
+
+1. **Multi-Region Extraction (Priority: HIGH)**
+   ```json
+   // Enhanced API request
+   {
+     "image": "data:image/jpeg;base64,...",
+     "regions": ["top", "bottom"]  // Extract both regions
+   }
+
+   // Enhanced response
+   {
+     "text": "Lightning Bolt",
+     "confidence": 0.95,
+     "bottom_text": {
+       "collector_number": "181",
+       "set_code": "DMU",  // May be partially visible or inferred from symbol
+       "language": "EN"
+     },
+     "candidates": [...]
+   }
+   ```
+
+2. **Set Symbol Recognition (Priority: MEDIUM)**
+   - Use image matching/classification for known MTG set symbols
+   - Requires building a database of set symbol images
+   - Could use __REDACTADO_PASSWORDS__ template matching or ML classification
+
+3. **Collector Number Extraction (Priority: HIGH)**
+   - Bottom region typically contains "XXX/YYY" pattern
+   - Regex: `\d{1,4}/\d{1,4}` or `\d{1,4}`
+   - Combined with set code, enables exact card identification
+
+4. **Fallback Strategy (Priority: HIGH)**
+   ```
+   IF card name found AND set_code found:
+       → Exact match (highest confidence)
+
+   IF card name found AND collector_number found:
+       → Match by name + collector_number
+
+   IF only card name found:
+       → Show version selector (current behavior)
+
+   IF multiple cards with same name in same set:
+       → Use collector_number to disambiguate
+   ```
+
+5. **Implementation Plan**
+   - Add `region="bottom"` support to OCR endpoint
+   - Create preprocessing for bottom 15-20% of card
+   - Add regex patterns for:
+     - Collector numbers: `\d{1,4}[/‑]\d{1,4}` or standalone `\d{1,4}`
+     - Set codes: `[A-Z]{3,4}` (3-4 uppercase letters)
+     - Language codes: `(EN|ES|FR|DE|IT|PT|JP|CN|KR)`
+   - Enhance BFF search to use bottom_text data for filtering
+
+6. **Configuration**
+   ```bash
+   # New environment variables
+   OCR_CROP_BOTTOM_RATIO=0.15  # Bottom 15% of card
+   OCR_EXTRACT_COLLECTOR_NUMBER=true
+   OCR_EXTRACT_SET_CODE=true
+   ```
+
+**Example Bottom Section Text:**
+```
+MTG: "181/281 • DMU • EN" + [set symbol image]
+Pokémon: "001/165 • MEW • ©2023 Pokémon"
+Yu-Gi-Oh!: "LOB-001 • 1st Edition" + [holo stamp]
+Lairen: "001/200 • HERM • 2024"
+```
 
 ### Rotated Cards (45°+ rotation)
 
