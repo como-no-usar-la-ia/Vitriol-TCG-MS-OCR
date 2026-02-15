@@ -218,6 +218,17 @@ class OCRProcessor:
         text = text.replace("|", "I").replace("0", "O").replace("1", "l")
         # Strip non-printable characters
         text = "".join(c for c in text if c.isprintable())
+
+        # Fix missing spaces after punctuation (common OCR issue)
+        # "Ezuri,Stalker" -> "Ezuri, Stalker"
+        import re
+        text = re.sub(r'([,;:])([A-Za-z])', r'\1 \2', text)
+
+        # Fix missing spaces before capital letters after __REDACTADO_PASSWORDS__
+        # "Stalker of Spheres" is fine, but "ofSpheres" -> "of Spheres"
+        # Only apply if previous char is __REDACTADO_PASSWORDS__ and next is uppercase
+        text = re.sub(r'([a-z])([A-Z])', r'\1 \2', text)
+
         return text.strip()
 
     def _select_best_candidate(
