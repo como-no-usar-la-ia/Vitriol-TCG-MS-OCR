@@ -1,6 +1,7 @@
 """OCR processor using RapidOCR."""
 
 import asyncio
+import re
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import Any
@@ -15,6 +16,14 @@ settings = get_settings()
 
 # Thread pool for CPU-bound OCR processing
 _executor = ThreadPoolExecutor(max_workers=2)
+
+# Common OCR character-to-digit corrections for collector numbers
+_OCR_DIGIT_CORRECTIONS = {
+    'O': '0', 'o': '0',
+    'l': '1', 'I': '1', '|': '1',
+    'Z': '2', 'z': '2',
+    'S': '5', 's': '5',
+}
 
 
 @lru_cache
@@ -50,13 +59,13 @@ class OCRProcessor:
     async def extract_text(
         self,
         image_bytes: bytes,
-        region: str = "top",
+        region: str = "auto",
     ) -> dict[str, Any]:
         """Extract text from an image.
 
         Args:
             image_bytes: Raw image bytes (JPEG, PNG, etc.)
-            region: Region to focus on ("top", "full", "auto")
+            region: Region to focus on ("top", "bottom", "full", "auto")
 
         Returns:
             Dict with:
@@ -64,6 +73,7 @@ class OCRProcessor:
                 - confidence: Overall confidence (0-1)
                 - candidates: List of all text candidates
                 - dimensions: Original image dimensions (width, height)
+                - set_info: Set information (only when region="auto")
 
         """
         # Run CPU-bound processing in thread pool
@@ -93,7 +103,11 @@ class OCRProcessor:
         height, width = image.shape[:2]
         dimensions = (width, height)
 
-        # Preprocess based on region
+        # Handle multi-region (auto) mode
+        if region == "auto":
+            return self._extract_multi_region(image, dimensions)
+
+        # Single region processing
         processed_image = self._preprocess(image, region)
 
         # Run OCR
@@ -103,21 +117,143 @@ class OCRProcessor:
         candidates = self._parse_ocr_result(result)
 
         if not candidates:
-            return {
+            response = {
                 "text": "",
                 "confidence": 0.0,
                 "candidates": [],
                 "dimensions": dimensions,
             }
+            if region == "bottom":
+                response["set_info"] = {"set_code": None, "collector_number": None, "raw_text": ""}
+            return response
 
-        # Get best candidate (highest confidence, preferring top of image)
+        # Get best candidate
         best = self._select_best_candidate(candidates, region)
 
-        return {
+        response = {
             "text": best["text"],
             "confidence": best["confidence"],
             "candidates": candidates,
             "dimensions": dimensions,
+        }
+
+        # Add set_info for bottom region
+        if region == "bottom":
+            set_info = self._parse_set_info(candidates)
+            response["set_info"] = set_info
+
+        return response
+
+    def _detect_card_region(self, image: np.ndarray) -> np.ndarray:
+        """Detect card borders and crop to card area.
+
+        Uses edge detection and contour analysis to find the largest
+        rectangular region in the image (the card).
+
+        Args:
+            image: OpenCV image (BGR)
+
+        Returns:
+            Cropped image containing just the card, or original if no card detected
+
+        """
+        height, width = image.shape[:2]
+        image_area = height * width
+
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+        edges = cv2.Canny(blurred, 50, 150)
+
+        # Dilate edges to close gaps
+        kernel = np.ones((3, 3), np.uint8)
+        edges = cv2.dilate(edges, kernel, iterations=1)
+
+        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        best_contour = None
+        max_area = 0
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if area < image_area * 0.1:
+                continue
+            if area > max_area:
+                peri = cv2.arcLength(contour, True)
+                approx = cv2.approxPolyDP(contour, 0.02 * peri, True)
+                if 4 <= len(approx) <= 6:  # Allow slight imperfection
+                    max_area = area
+                    best_contour = approx
+
+        if best_contour is not None:
+            x, y, w, h = cv2.boundingRect(best_contour)
+            # Validate aspect ratio: portrait only (5:7 ± tolerance)
+            # Landscape (1.1+) is excluded because it matches internal text boxes
+            aspect = w / h if h > 0 else 0
+            contour_area = w * h
+            if 0.5 <= aspect <= 0.95 and contour_area >= image_area * 0.25:
+                print(f"[OCR] Card detected: {w}x{h} at ({x},{y}), aspect={aspect:.2f}", flush=True)
+                return image[y:y+h, x:x+w]
+
+        print("[OCR] No card border detected, using full image", flush=True)
+        return image
+
+    def _extract_multi_region(
+        self,
+        image: np.ndarray,
+        dimensions: tuple[int, int],
+    ) -> dict[str, Any]:
+        """Extract text from multiple regions (top and bottom).
+
+        Args:
+            image: OpenCV image (BGR)
+            dimensions: Original image dimensions
+
+        Returns:
+            Dict with card name candidates and set_info
+
+        """
+        height, width = image.shape[:2]
+        print(f"[OCR] Processing image {width}x{height} with multi-region mode", flush=True)
+
+        # Detect and crop to card region before processing
+        image = self._detect_card_region(image)
+        height, width = image.shape[:2]
+        print(f"[OCR] After card detection: {width}x{height}", flush=True)
+
+        # Process top region (card name)
+        top_processed = self._preprocess(image, "top")
+        print(f"[OCR] Top region cropped to {top_processed.shape[1]}x{top_processed.shape[0]}", flush=True)
+        top_result, _ = self._ocr(top_processed)
+        top_candidates = self._parse_ocr_result(top_result)
+        print(f"[OCR] Top candidates: {[c['text'] for c in top_candidates]}", flush=True)
+
+        # Process bottom region (set info)
+        bottom_processed = self._preprocess(image, "bottom")
+        print(f"[OCR] Bottom region cropped to {bottom_processed.shape[1]}x{bottom_processed.shape[0]}", flush=True)
+        bottom_result, _ = self._ocr(bottom_processed)
+        bottom_candidates = self._parse_ocr_result(bottom_result, clean_for_set=False)
+        print(f"[OCR] Bottom candidates: {[c['text'] for c in bottom_candidates]}", flush=True)
+
+        # Parse set info from bottom candidates
+        set_info = self._parse_set_info(bottom_candidates)
+        print(f"[OCR] Parsed set_info: {set_info}", flush=True)
+
+        # Select best card name candidate
+        if top_candidates:
+            best = self._select_best_candidate(top_candidates, "top")
+            text = best["text"]
+            confidence = best["confidence"]
+            print(f"[OCR] Selected best candidate: '{text}' (confidence: {confidence:.3f})", flush=True)
+        else:
+            text = ""
+            confidence = 0.0
+            print("[OCR] WARNING: No top candidates found!", flush=True)
+
+        return {
+            "text": text,
+            "confidence": confidence,
+            "candidates": top_candidates,
+            "dimensions": dimensions,
+            "set_info": set_info,
         }
 
     def _preprocess(self, image: np.ndarray, region: str) -> np.ndarray:
@@ -146,6 +282,13 @@ class OCRProcessor:
             # Crop top portion where card name is typically located
             crop_height = int(image.shape[0] * settings.crop_top_ratio)
             image = image[:crop_height, :]
+            print(f"[OCR] Top crop: 0 to {crop_height}px (ratio={settings.crop_top_ratio})", flush=True)
+        elif region == "bottom":
+            # Crop bottom portion where set info is located
+            # Use a larger area (65% to 100%) to capture more of the bottom
+            crop_start = int(image.shape[0] * 0.65)
+            image = image[crop_start:, :]
+            print(f"[OCR] Bottom crop: {crop_start} to {image.shape[0]+crop_start}px (65%-100%)", flush=True)
 
         # Convert to grayscale
         if len(image.shape) == 3:
@@ -165,6 +308,7 @@ class OCRProcessor:
     def _parse_ocr_result(
         self,
         result: list | None,
+        clean_for_set: bool = False,
     ) -> list[dict[str, Any]]:
         """Parse RapidOCR result into structured candidates.
 
@@ -174,6 +318,7 @@ class OCRProcessor:
 
         Args:
             result: Raw RapidOCR result
+            clean_for_set: If True, use lighter cleaning for set codes
 
         Returns:
             List of candidate dicts with text, confidence, bbox
@@ -188,7 +333,10 @@ class OCRProcessor:
                 bbox, text, confidence = item[0], item[1], item[2]
 
                 # Clean text
-                text = self._clean_text(str(text))
+                if clean_for_set:
+                    text = self._clean_text_for_set(str(text))
+                else:
+                    text = self._clean_text(str(text))
 
                 if text and confidence >= settings.min_confidence:
                     # Convert bbox to list
@@ -203,7 +351,7 @@ class OCRProcessor:
         return candidates
 
     def _clean_text(self, text: str) -> str:
-        """Clean extracted text.
+        """Clean extracted text for card names.
 
         Args:
             text: Raw OCR text
@@ -214,22 +362,252 @@ class OCRProcessor:
         """
         # Remove extra whitespace
         text = " ".join(text.split())
-        # Remove common OCR artifacts
-        text = text.replace("|", "I").replace("0", "O").replace("1", "l")
         # Strip non-printable characters
         text = "".join(c for c in text if c.isprintable())
 
         # Fix missing spaces after punctuation (common OCR issue)
         # "Ezuri,Stalker" -> "Ezuri, Stalker"
-        import re
         text = re.sub(r'([,;:])([A-Za-z])', r'\1 \2', text)
 
         # Fix missing spaces before capital letters after __REDACTADO_PASSWORDS__
         # "Stalker of Spheres" is fine, but "ofSpheres" -> "of Spheres"
-        # Only apply if previous char is __REDACTADO_PASSWORDS__ and next is uppercase
+        # Must run BEFORE OCR artifact replacement so "|" doesn't trigger splits
         text = re.sub(r'([a-z])([A-Z])', r'\1 \2', text)
 
+        # Remove common OCR artifacts for card names (after space fixes)
+        text = text.replace("|", "I").replace("0", "O").replace("1", "l")
+
         return text.strip()
+
+    def _clean_text_for_set(self, text: str) -> str:
+        """Clean extracted text for set codes (lighter cleaning).
+
+        Preserves numbers and special characters that are common in set codes.
+
+        Args:
+            text: Raw OCR text
+
+        Returns:
+            Cleaned text
+
+        """
+        # Remove extra whitespace
+        text = " ".join(text.split())
+        # Strip non-printable characters
+        text = "".join(c for c in text if c.isprintable())
+        return text.strip()
+
+    def _normalize_collector_number(self, text: str) -> str:
+        """Normalize common OCR character errors in collector numbers."""
+        result = "".join(_OCR_DIGIT_CORRECTIONS.get(c, c) for c in text)
+        return result.lstrip('0') or '0'
+
+    # Common words that should never be treated as set codes
+    _COMMON_WORDS = frozenset({
+        'WHO', 'THE', 'AND', 'FOR', 'NOT', 'YES', 'CARD', 'TEXT',
+        'LAS', 'LOS', 'DEL', 'POR', 'TWO', 'SIX', 'ALL', 'HER', 'HIS',
+        'ART', 'LLC', 'INC', 'USA', 'WOC', 'TM', 'BY',
+        # Language codes that are not MTG set codes
+        'EN', 'ES', 'FR', 'DE', 'IT', 'PT', 'JP', 'CN', 'KR', 'JA', 'KO', 'RU', 'PH', 'CS', 'CT',
+    })
+
+    def _extract_set_codes_from_concatenated(self, text: str) -> list[str]:
+        """Extract potential set codes from concatenated OCR text.
+
+        OCR often concatenates tokens: "SS2ENDAARKEN" contains "SS2".
+        This finds alphanumeric sequences of 2-5 chars that look like set codes
+        at the start of longer tokens.
+
+        Returns list of potential set code candidates found.
+        """
+        candidates = []
+        # Find long tokens (>5 chars) that might contain a set code at the start
+        for token in text.split():
+            if len(token) <= 5:
+                continue
+            # Try to extract set code patterns from the start:
+            # Letter(s) + digit(s): SS2, M21, MOM3 → take letters+digits block
+            # Digit(s) + letter(s): 2XM, 10E
+            match = re.match(r'^([A-Z]{1,4}\d{1,2})(?=[A-Z])', token)
+            if match and self._is_valid_set_candidate(match.group(1)):
+                candidates.append(match.group(1))
+            else:
+                match = re.match(r'^(\d{1,2}[A-Z]{1,3})(?=[A-Z\d])', token)
+                if match and self._is_valid_set_candidate(match.group(1)):
+                    candidates.append(match.group(1))
+                else:
+                    # Pure letter code at start: "ONEENDAARKEN" → "ONE"
+                    match = re.match(r'^([A-Z]{2,4})(?=\d|[A-Z]{2})', token)
+                    if match and self._is_valid_set_candidate(match.group(1)):
+                        candidates.append(match.group(1))
+        return candidates
+
+    def _is_valid_set_candidate(self, code: str) -> bool:
+        """Check if a string could be a valid set code."""
+        if code in self._COMMON_WORDS:
+            return False
+        if len(code) < 2 or len(code) > 5:
+            return False
+        # Must have at least one letter
+        if not any(c.isalpha() for c in code):
+            return False
+        return True
+
+    def _parse_set_info(
+        self,
+        candidates: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Parse set information from OCR candidates.
+
+        Looks for patterns like:
+        - "ONE 123" or "ONE-123" or "SS2 4" (set code + collector number)
+        - "LAI-001" or "LAI 001" (Lairen: set code + number)
+        - "123/200" (collector number with total)
+        - Standalone numbers (collector number only)
+
+        Set codes can be alphanumeric (SS2, M21, 2XM, 10E, ONE, MOM).
+
+        Args:
+            candidates: OCR candidates from bottom region
+
+        Returns:
+            Dict with set_code, collector_number, set_code_candidates, and raw_text
+
+        """
+        if not candidates:
+            print("[OCR] No candidates for set_info parsing", flush=True)
+            return {"set_code": None, "collector_number": None, "set_code_candidates": [], "raw_text": ""}
+
+        # Combine all text for analysis
+        all_text = " ".join(c["text"] for c in candidates)
+        print(f"[OCR] Parsing set_info from raw text: '{all_text}'", flush=True)
+
+        set_code = None
+        collector_number = None
+        set_code_candidates: list[str] = []
+
+        # Normalize: replace middle dots __REDACTADO_PASSWORDS__
+        normalized_text = all_text.replace('·', ' ')
+        print(f"[OCR] Normalized text: '{normalized_text}'", flush=True)
+
+        # Extract set codes from concatenated tokens (e.g., "SS2ENDAARKEN" → ["SS2"])
+        concat_candidates = self._extract_set_codes_from_concatenated(normalized_text)
+        if concat_candidates:
+            print(f"[OCR] Found candidates in concatenated text: {concat_candidates}", flush=True)
+
+        # Pattern 1: Set code + number - "ONE 317", "SS2 4", "M21 123"
+        # Set codes can be alphanumeric (2-5 chars with at least one letter)
+        mtg_dot_pattern = r'\b([A-Z0-9]{2,5})[\s·\-–—]+([0-9O][0-9O]{0,3})\b'
+        for match in re.finditer(mtg_dot_pattern, normalized_text):
+            potential_code = match.group(1)
+            potential_num = match.group(2)
+            if self._is_valid_set_candidate(potential_code):
+                normalized_num = self._normalize_collector_number(potential_num)
+                print(f"[OCR] Found set+num pattern: {potential_code} {normalized_num}", flush=True)
+                if potential_code not in set_code_candidates:
+                    set_code_candidates.append(potential_code)
+                if not set_code:
+                    set_code = potential_code
+                    collector_number = normalized_num
+
+        # Pattern 2: Code with dash - "LAI-001", "SS2-4"
+        if not set_code:
+            dash_pattern = r'\b([A-Z0-9]{2,5})[\-–—]([0-9O][0-9O]{0,3})\b'
+            match = re.search(dash_pattern, normalized_text)
+            if match:
+                potential_code = match.group(1)
+                potential_num = match.group(2)
+                if self._is_valid_set_candidate(potential_code):
+                    normalized_num = self._normalize_collector_number(potential_num)
+                    print(f"[OCR] Found dash pattern: {potential_code}-{normalized_num}", flush=True)
+                    set_code = potential_code
+                    collector_number = normalized_num
+                    if potential_code not in set_code_candidates:
+                        set_code_candidates.append(potential_code)
+
+        # Pattern 3: "SET·EN" pattern (language indicator)
+        # e.g., "ONE·EN", "SS2·EN" -> extract set code
+        if not set_code:
+            mtg_en_pattern = r'\b([A-Z0-9]{2,5})·EN\b'
+            match = re.search(mtg_en_pattern, all_text)
+            if match:
+                potential_code = match.group(1)
+                if self._is_valid_set_candidate(potential_code):
+                    print(f"[OCR] Found '·EN' pattern: {potential_code}", flush=True)
+                    set_code = potential_code
+                    if potential_code not in set_code_candidates:
+                        set_code_candidates.append(potential_code)
+
+        # Pattern 4: Number with slash "317/200" - collector number
+        if not collector_number:
+            slash_pattern = r'\b([0-9O][0-9O]{1,3})\s*/\s*[0-9O]{1,4}\b'
+            match = re.search(slash_pattern, normalized_text)
+            if match:
+                potential_num = match.group(1)
+                collector_number = self._normalize_collector_number(potential_num)
+                print(f"[OCR] Found slash pattern: collector_number={collector_number}", flush=True)
+
+        # Pattern 5: Standalone number (collector number)
+        # Pre-clean tokens: strip non-OCR-digit chars from edges of mostly-digit tokens
+        # e.g., "ROl56" → "Ol56" (R is not an OCR digit), then normalize → "156"
+        # Requirements: token >= 4 chars, >= 3 OCR-digit chars (avoids "all" → "ll" → "11")
+        ocr_digit_chars = set('0123456789OoIl|ZzSs')
+        cleaned_tokens = []
+        for token in normalized_text.split():
+            if len(token) < 4:
+                continue
+            ocr_count = sum(1 for c in token if c in ocr_digit_chars)
+            if ocr_count >= 3 and ocr_count >= len(token) * 0.5:
+                # Strip leading/trailing chars that aren't OCR-digits
+                start = 0
+                while start < len(token) and token[start] not in ocr_digit_chars:
+                    start += 1
+                end = len(token)
+                while end > start and token[end - 1] not in ocr_digit_chars:
+                    end -= 1
+                stripped = token[start:end]
+                if stripped and len(stripped) >= 3 and stripped != token:
+                    print(f"[OCR] Pre-cleaned token '{token}' -> '{stripped}'", flush=True)
+                    cleaned_tokens.append(stripped)
+        search_text = normalized_text + ' ' + ' '.join(cleaned_tokens) if cleaned_tokens else normalized_text
+        if not collector_number:
+            potential_nums = re.findall(r'\b([0-9OlI][0-9OlI]{1,3})\b', search_text)
+            print(f"[OCR] Found potential collector numbers: {potential_nums}", flush=True)
+            for num in potential_nums:
+                normalized_num = self._normalize_collector_number(num)
+                try:
+                    num_int = int(normalized_num)
+                    if 1 <= num_int <= 999 and not (1900 <= num_int <= 2100):
+                        collector_number = str(num_int)
+                        print(f"[OCR] Found collector_number from '{num}' -> '{collector_number}'", flush=True)
+                        break
+                except ValueError:
+                    continue
+
+        # Pattern 6: Standalone set code candidates (alphanumeric 2-5 chars)
+        # Collect all potential codes even if we already have one
+        alphanumeric_codes = re.findall(r'\b([A-Z][A-Z0-9]{1,4})\b', normalized_text)
+        # Also find codes starting with digit like "2XM", "10E"
+        alphanumeric_codes += re.findall(r'\b([0-9][A-Z][A-Z0-9]{0,3})\b', normalized_text)
+        # Add candidates extracted from concatenated tokens
+        alphanumeric_codes += concat_candidates
+        for code in alphanumeric_codes:
+            if self._is_valid_set_candidate(code) and code not in set_code_candidates:
+                set_code_candidates.append(code)
+
+        # If we still have no set_code but have candidates, use the first one
+        if not set_code and set_code_candidates:
+            set_code = set_code_candidates[0]
+            print(f"[OCR] Using first candidate as set_code: {set_code}", flush=True)
+
+        result = {
+            "set_code": set_code,
+            "collector_number": collector_number,
+            "set_code_candidates": set_code_candidates,
+            "raw_text": all_text,
+        }
+        print(f"[OCR] Final set_info result: {result}", flush=True)
+        return result
 
     def _select_best_candidate(
         self,
@@ -239,9 +617,9 @@ class OCRProcessor:
         """Select the best candidate from OCR results.
 
         For card names, we prefer:
-        1. Text at the top of the image (smaller y coordinate)
-        2. Higher confidence
-        3. Longer text (more likely to be a card name)
+        1. Longer text (card names are usually 5-30 chars, not "Tesoro", "Angel")
+        2. Text at the top of the image (smaller y coordinate)
+        3. Higher confidence
 
         Args:
             candidates: List of OCR candidates
@@ -258,6 +636,20 @@ class OCRProcessor:
         scored = []
         for c in candidates:
             score = c["confidence"]
+            text_len = len(c["text"])
+
+            print(f"[OCR] Scoring candidate '{c['text']}' (len={text_len}, conf={c['confidence']:.3f})", flush=True)
+
+            # MAJOR bonus for longer text (card names vs __REDACTADO_INTERNAL_API_SECRET__ words)
+            # "Capullo del arbol infestado" (27 chars) >> "Tesoro" (6 chars)
+            # This is the most important factor
+            if text_len >= 15:
+                score += 0.5  # Long name - very likely correct
+            elif text_len >= 10:
+                score += 0.3  # Medium length
+            elif text_len >= 5:
+                score += 0.1  # Short but reasonable
+            # else: very __REDACTADO_INTERNAL_API_SECRET__ text like "Angel" (5) - no bonus
 
             # Bonus for position (top of card = smaller y)
             if c.get("bbox") and len(c["bbox"]) >= 2:
@@ -267,16 +659,13 @@ class OCRProcessor:
                 avg_y = sum(y_coords) / len(y_coords)
                 # Normalize (smaller y = higher score)
                 position_score = 1.0 - (avg_y / 1000)  # Assume max 1000px height
-                score += position_score * 0.3
+                score += position_score * 0.2
 
-            # Bonus for reasonable length (card names are usually 2-30 chars)
-            text_len = len(c["text"])
-            if 3 <= text_len <= 30:
-                score += 0.1
-
+            print(f"[OCR]   -> final score: {score:.3f}", flush=True)
             scored.append((score, c))
 
         # Sort by score descending
         scored.sort(key=lambda x: x[0], reverse=True)
 
+        print(f"[OCR] Winner: '{scored[0][1]['text']}' with score {scored[0][0]:.3f}", flush=True)
         return scored[0][1]

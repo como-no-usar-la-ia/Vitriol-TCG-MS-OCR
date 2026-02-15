@@ -10,8 +10,9 @@ class OCRRegion(str, Enum):
     """Region of the card to focus OCR on."""
 
     TOP = "top"  # Top portion (card name)
+    BOTTOM = "bottom"  # Bottom portion (set info, collector number)
     FULL = "full"  # Full image
-    AUTO = "auto"  # Auto-detect
+    AUTO = "auto"  # Multi-region: scan both top and bottom
 
 
 class OCRRequest(BaseModel):
@@ -19,8 +20,8 @@ class OCRRequest(BaseModel):
 
     image: Annotated[str, Field(..., description="Base64 encoded image (data URL format)")]
     region: OCRRegion = Field(
-        OCRRegion.TOP,
-        description="Region of card to focus on (top=name, full=entire card, auto=detect)",
+        OCRRegion.AUTO,
+        description="Region of card to focus on (top=name, bottom=set info, full=entire card, auto=both top and bottom)",
     )
 
 
@@ -30,6 +31,14 @@ class OCRTextCandidate(BaseModel):
     text: str = Field(..., description="Extracted text")
     confidence: float = Field(..., ge=0.0, le=1.0, description="Confidence score (0-1)")
     bbox: list[list[float]] | None = Field(None, description="Bounding box polygon [[x1,y1], [x2,y2], [x3,y3], [x4,y4]]")
+
+
+class SetInfo(BaseModel):
+    """Set information extracted from bottom of card."""
+
+    set_code: str | None = Field(None, description="Set code (e.g., 'ONE', 'BRO', 'LAI-001')")
+    collector_number: str | None = Field(None, description="Collector number (e.g., '123', '001/200')")
+    raw_text: str = Field(default="", description="Raw text extracted from bottom region")
 
 
 class OCRResponse(BaseModel):
@@ -46,6 +55,11 @@ class OCRResponse(BaseModel):
     image_dimensions: tuple[int, int] | None = Field(
         None,
         description="Original image dimensions (width, height)",
+    )
+    # Multi-region fields
+    set_info: SetInfo | None = Field(
+        None,
+        description="Set information extracted from bottom region (only when region=auto)",
     )
 
 

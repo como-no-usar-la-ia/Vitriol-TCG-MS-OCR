@@ -11,6 +11,7 @@ from ocr_service.api.schemas import (
     OCRRequest,
     OCRResponse,
     OCRTextCandidate,
+    SetInfo,
 )
 from ocr_service.config import get_settings
 from ocr_service.core.processor import get_ocr_processor
@@ -26,13 +27,14 @@ async def extract_text(request: OCRRequest) -> OCRResponse:
     """Extract text from a card image.
 
     Accepts a base64-encoded image and returns the extracted text
-    (typically the card name).
+    (typically the card name). When region="auto", also extracts
+    set information from the bottom of the card.
 
     Args:
         request: OCR request with image data and region option
 
     Returns:
-        OCRResponse with extracted text, confidence, and candidates
+        OCRResponse with extracted text, confidence, candidates, and optionally set_info
 
     Raises:
         400: Invalid image data or format
@@ -113,6 +115,15 @@ async def extract_text(request: OCRRequest) -> OCRResponse:
         for c in result.get("candidates", [])
     ]
 
+    # Build set_info if present
+    set_info = None
+    if result.get("set_info"):
+        set_info = SetInfo(
+            set_code=result["set_info"].get("set_code"),
+            collector_number=result["set_info"].get("collector_number"),
+            raw_text=result["set_info"].get("raw_text", ""),
+        )
+
     return OCRResponse(
         text=result["text"],
         confidence=result["confidence"],
@@ -120,6 +131,7 @@ async def extract_text(request: OCRRequest) -> OCRResponse:
         candidates=candidates,
         region_used=request.region,
         image_dimensions=result.get("dimensions"),
+        set_info=set_info,
     )
 
 

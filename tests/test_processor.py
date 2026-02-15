@@ -180,5 +180,200 @@ class TestOCRProcessorIntegration:
         assert result["dimensions"] == (200, 100)
 
 
+class TestParseSetInfo:
+    """Tests for set_info parsing and collector number normalization."""
+
+    def test_parse_set_info_mtg_en_pattern(self):
+        """Test detection of 'ONE·EN IUNGSHAN' pattern extracts 'ONE' not 'EN'."""
+        processor = OCRProcessor()
+        candidates = [
+            {"text": "3/3", "confidence": 0.95, "bbox": None},
+            {"text": "3l7", "confidence": 0.90, "bbox": None},
+            {"text": "ONE·EN IUNGSHAN", "confidence": 0.92, "bbox": None},
+        ]
+
+        set_info = processor._parse_set_info(candidates)
+
+        assert set_info["set_code"] == "ONE"
+        assert set_info["collector_number"] == "317"
+
+    def test_parse_set_info_en_not_accepted_as_set_code(self):
+        """Test that language code 'EN' is not accepted as a standalone set code."""
+        processor = OCRProcessor()
+        candidates = [
+            {"text": "317", "confidence": 0.95, "bbox": None},
+            {"text": "EN", "confidence": 0.90, "bbox": None},
+        ]
+
+        set_info = processor._parse_set_info(candidates)
+
+        assert set_info["set_code"] != "EN"
+        assert set_info["collector_number"] == "317"
+
+    def test_normalize_collector_number(self):
+        """Test collector number normalization for common OCR errors."""
+        processor = OCRProcessor()
+
+        assert processor._normalize_collector_number("3l7") == "317"
+        assert processor._normalize_collector_number("OO1") == "1"
+        assert processor._normalize_collector_number("I23") == "123"
+        assert processor._normalize_collector_number("S5") == "55"
+        assert processor._normalize_collector_number("317") == "317"
+        assert processor._normalize_collector_number("O") == "0"
+
+    def test_parse_set_info_standard_mtg_pattern(self):
+        """Test standard 'SET 123' pattern still works."""
+        processor = OCRProcessor()
+        candidates = [
+            {"text": "DMU 42", "confidence": 0.95, "bbox": None},
+        ]
+
+        set_info = processor._parse_set_info(candidates)
+
+        assert set_info["set_code"] == "DMU"
+        assert set_info["collector_number"] == "42"
+        assert "DMU" in set_info["set_code_candidates"]
+
+    def test_parse_set_info_alphanumeric_set_code(self):
+        """Test alphanumeric set codes like SS2, M21, 2XM."""
+        processor = OCRProcessor()
+
+        # SS2 (Signature Spellbook)
+        candidates = [{"text": "SS2 4", "confidence": 0.90, "bbox": None}]
+        result = processor._parse_set_info(candidates)
+        assert result["set_code"] == "SS2"
+        assert result["collector_number"] == "4"
+
+        # M21 (Core Set 2021)
+        candidates = [{"text": "M21 123", "confidence": 0.90, "bbox": None}]
+        result = processor._parse_set_info(candidates)
+        assert result["set_code"] == "M21"
+        assert result["collector_number"] == "123"
+
+    def test_parse_set_info_concatenated_text(self):
+        """Test that concatenated OCR text is split correctly."""
+        processor = OCRProcessor()
+
+        # "SS2ENDAARKEN" should split to "SS2 EN DAARKEN"
+        candidates = [{"text": "SS2ENDAARKEN", "confidence": 0.85, "bbox": None}]
+        result = processor._parse_set_info(candidates)
+        assert "SS2" in result["set_code_candidates"]
+
+    def test_parse_set_info_candidates_list(self):
+        """Test that set_code_candidates contains all found candidates."""
+        processor = OCRProcessor()
+        candidates = [
+            {"text": "ONE 317", "confidence": 0.95, "bbox": None},
+            {"text": "DMU", "confidence": 0.80, "bbox": None},
+        ]
+        result = processor._parse_set_info(candidates)
+        assert result["set_code"] == "ONE"
+        assert "ONE" in result["set_code_candidates"]
+        assert "DMU" in result["set_code_candidates"]
+
+    def test_parse_set_info_empty_candidates(self):
+        """Test empty candidates returns set_code_candidates as empty list."""
+        processor = OCRProcessor()
+        result = processor._parse_set_info([])
+        assert result["set_code_candidates"] == []
+        assert result["set_code"] is None
+
+    def test_extract_set_codes_from_concatenated(self):
+        """Test extraction of set codes from concatenated OCR text."""
+        processor = OCRProcessor()
+        # Alphanumeric codes (letter+digit transition) are reliably extracted
+        assert "SS2" in processor._extract_set_codes_from_concatenated("SS2ENDAARKEN")
+        assert "M21" in processor._extract_set_codes_from_concatenated("M21SOMETHING")
+        # Pure letter codes are best-effort (BFF validation handles filtering)
+        result = processor._extract_set_codes_from_concatenated("ONEENDAARKEN")
+        assert len(result) > 0  # Should find something
+
+    def test_parse_set_info_2xm_standalone(self):
+        """Test codes starting with digit like 2XM when standalone."""
+        processor = OCRProcessor()
+        candidates = [{"text": "2XM 123", "confidence": 0.90, "bbox": None}]
+        result = processor._parse_set_info(candidates)
+        # 2XM starts with digit, may not match pattern 1 but should be in candidates
+        assert result["collector_number"] == "123"
+
+
+    def test_parse_set_info_dirty_collector_number(self):
+        """Test collector_number extraction from OCR-dirty tokens like 'ROl56'."""
+        processor = OCRProcessor()
+        # OCR reads "ROl56" from card footer - R is not an OCR digit but Ol56 is
+        candidates = [{"text": "ONE ROl56", "confidence": 0.85, "bbox": None}]
+        result = processor._parse_set_info(candidates)
+        assert result["set_code"] == "ONE"
+        assert result["collector_number"] == "156"
+
+    def test_parse_set_info_dirty_collector_trailing_letters(self):
+        """Test collector_number with trailing non-digit letters stripped."""
+        processor = OCRProcessor()
+        candidates = [{"text": "Ol56R", "confidence": 0.85, "bbox": None}]
+        result = processor._parse_set_info(candidates)
+        assert result["collector_number"] == "156"
+
+    def test_parse_set_info_no_false_positive_from_all(self):
+        """Test that 'all' in card text does NOT become collector_number '11'."""
+        processor = OCRProcessor()
+        candidates = [{"text": "all lands you control. Equip 2", "confidence": 0.85, "bbox": None}]
+        result = processor._parse_set_info(candidates)
+        # "all" should NOT be cleaned to "ll" → "11"
+        # The only valid number here is "2" which is a standalone digit (too __REDACTADO_INTERNAL_API_SECRET__ for pattern 5)
+        assert result["collector_number"] != "11"
+
+    def test_parse_set_info_MOl24_cleaned(self):
+        """Test that 'MOl24' is pre-cleaned to 'Ol24' and becomes collector_number '124'."""
+        processor = OCRProcessor()
+        candidates = [{"text": "Equip MOl24 CUbisoft", "confidence": 0.85, "bbox": None}]
+        result = processor._parse_set_info(candidates)
+        assert result["collector_number"] == "124"
+
+
+class TestDetectCardRegion:
+    """Tests for card border detection."""
+
+    def test_detect_card_in_image(self):
+        """Test detection of a white card on black background."""
+        processor = OCRProcessor()
+
+        # Create a black image with a white rectangle (card)
+        image = np.zeros((600, 400, 3), dtype=np.uint8)
+        # Draw a white card-shaped rectangle (aspect ~5:7)
+        cv2.rectangle(image, (50, 50), (350, 470), (255, 255, 255), -1)
+
+        result = processor._detect_card_region(image)
+
+        # Should crop to approximately the card area
+        h, w = result.shape[:2]
+        assert 250 < w < 350, f"Width {w} not in expected range"
+        assert 350 < h < 470, f"Height {h} not in expected range"
+
+    def test_detect_card_no_card(self):
+        """Test fallback when no card is detected."""
+        processor = OCRProcessor()
+
+        # Uniform gray image - no edges to detect
+        image = np.full((400, 300, 3), 128, dtype=np.uint8)
+
+        result = processor._detect_card_region(image)
+
+        # Should return original image unchanged
+        assert result.shape == image.shape
+
+    def test_detect_card_ignores_small_contours(self):
+        """Test that small rectangles are ignored."""
+        processor = OCRProcessor()
+
+        # Black image with a tiny white rectangle (< 10% of image)
+        image = np.zeros((600, 400, 3), dtype=np.uint8)
+        cv2.rectangle(image, (180, 280), (220, 320), (255, 255, 255), -1)
+
+        result = processor._detect_card_region(image)
+
+        # Should return original (small rect ignored)
+        assert result.shape == image.shape
+
+
 # Import cv2 for the test fixtures
 import cv2

@@ -27,11 +27,12 @@ class Settings(BaseSettings):
     max_image_size_mb: int = 10
     max_image_width: int = 2048
     max_image_height: int = 2048
-    default_region: str = "top"  # top, full, auto
+    default_region: str = "auto"  # top, bottom, full, auto
     ocr_timeout_seconds: float = 30.0
 
     # Preprocessing settings
     crop_top_ratio: float = 0.25  # Crop top 25% for card name
+    crop_bottom_start: float = 0.80  # Crop bottom 20% for set info
     min_confidence: float = 0.3  # Minimum confidence to return text
 
 
