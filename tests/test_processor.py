@@ -337,17 +337,17 @@ class TestDetectCardRegion:
         """Test detection of a white card on black background."""
         processor = OCRProcessor()
 
-        # Create a black image with a white rectangle (card)
-        image = np.zeros((600, 400, 3), dtype=np.uint8)
-        # Draw a white card-shaped rectangle (aspect ~5:7)
-        cv2.rectangle(image, (50, 50), (350, 470), (255, 255, 255), -1)
+        # Create a black image with a white rectangle (card) covering >70% area
+        image = np.zeros((700, 500, 3), dtype=np.uint8)
+        # Draw a white card-shaped rectangle (aspect ~5:7, ~85% of image area)
+        cv2.rectangle(image, (10, 10), (490, 680), (255, 255, 255), -1)
 
         result = processor._detect_card_region(image)
 
         # Should crop to approximately the card area
         h, w = result.shape[:2]
-        assert 250 < w < 350, f"Width {w} not in expected range"
-        assert 350 < h < 470, f"Height {h} not in expected range"
+        assert 400 < w < 500, f"Width {w} not in expected range"
+        assert 600 < h < 700, f"Height {h} not in expected range"
 
     def test_detect_card_no_card(self):
         """Test fallback when no card is detected."""

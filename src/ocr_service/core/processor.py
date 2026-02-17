@@ -189,7 +189,7 @@ class OCRProcessor:
             # Landscape (1.1+) is excluded because it matches internal text boxes
             aspect = w / h if h > 0 else 0
             contour_area = w * h
-            if 0.5 <= aspect <= 0.95 and contour_area >= image_area * 0.25:
+            if 0.5 <= aspect <= 0.95 and contour_area >= image_area * 0.80:
                 print(f"[OCR] Card detected: {w}x{h} at ({x},{y}), aspect={aspect:.2f}", flush=True)
                 return image[y:y+h, x:x+w]
 
