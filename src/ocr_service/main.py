@@ -10,28 +10,51 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from mtcg_common.logging import configure_logging, get_logger
+from mtcg_common.metrics import (
+    PrometheusASGIMiddleware,
+    init_metrics,
+    metrics_endpoint,
+)
 from ocr_service.api.routes import router, health_router
 from ocr_service.config import get_settings
 
 settings = get_settings()
+
+configure_logging(
+    service_name="ocr-service",
+    environment=settings.environment,
+    log_level=settings.log_level,
+    json_format=True,
+)
+
+logger = get_logger(__name__)
 
 
 # Lifespan management
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manage application lifespan."""
+    # Initialize metrics
+    init_metrics(
+        service_name="ocr-service",
+        service_version="0.1.0",
+        environment=settings.environment,
+    )
+
     # Startup - pre-load OCR model
     from ocr_service.core.processor import get_ocr_processor
 
-    print("Starting OCR Service...")
+    logger.info("Starting OCR Service...")
+
     # Pre-initialize the processor (loads ONNX models)
     processor = get_ocr_processor()
-    print(f"OCR processor initialized (backend: {processor.backend})")
+    logger.info("OCR processor initialized", backend=processor.backend)
 
     yield
 
     # Shutdown
-    print("Shutting down OCR Service...")
+    logger.info("Shutting down OCR Service...")
 
 
 # FastAPI app
@@ -41,6 +64,9 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+# Prometheus metrics middleware (must be first to track all requests)
+app.add_middleware(PrometheusASGIMiddleware, app_name="ocr-service")
 
 # CORS middleware
 app.add_middleware(
@@ -65,6 +91,12 @@ async def health_check():
         "version": "0.1.0",
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+
+
+@app.get("/metrics")
+async def metrics():
+    """Metrics endpoint for Prometheus scraping."""
+    return await metrics_endpoint()
 
 
 # CLI

@@ -22,6 +22,7 @@ RUN pip install --no-cache-dir \
     uvicorn[standard]>=0.24.0 \
     structlog>=24.1.0 \
     python-multipart>=0.0.6 \
+    prometheus-client>=0.21.0 \
     rapidocr-onnxruntime>=1.3.0 \
     opencv-python-headless>=4.8.0 \
     pillow>=10.0.0 \
