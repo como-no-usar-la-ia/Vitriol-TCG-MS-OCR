@@ -23,6 +23,7 @@ class OCRRequest(BaseModel):
         OCRRegion.AUTO,
         description="Region of card to focus on (top=name, bottom=set info, full=entire card, auto=both top and bottom)",
     )
+    game: str | None = Field(None, description="Game identifier: 'mtg', 'lairen', etc.")
 
 
 class OCRTextCandidate(BaseModel):

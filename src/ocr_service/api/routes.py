@@ -95,6 +95,7 @@ async def extract_text(request: OCRRequest) -> OCRResponse:
         result = await processor.extract_text(
             image_bytes=image_bytes,
             region=request.region.value,
+            game=request.game,
         )
     except Exception as e:
         raise HTTPException(

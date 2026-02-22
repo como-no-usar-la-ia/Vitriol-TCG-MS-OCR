@@ -85,17 +85,46 @@ class TestOCRProcessor:
         assert best["confidence"] == 0.95
 
     def test_select_best_candidate_multiple(self):
-        """Test candidate selection with multiple candidates."""
+        """Test candidate selection: candidates on different rows — no combination."""
         processor = OCRProcessor()
 
+        # Y positions 40px apart → different rows → no combination → "Lightning" wins
+        # (higher confidence + higher position in card)
         candidates = [
             {"text": "Lightning", "confidence": 0.9, "bbox": [[0, 10], [100, 10], [100, 30], [0, 30]]},
             {"text": "Bolt", "confidence": 0.85, "bbox": [[0, 50], [50, 50], [50, 70], [0, 70]]},
         ]
 
         best = processor._select_best_candidate(candidates, "top")
-        # First candidate has higher y position (top of image) and higher confidence
         assert best["text"] == "Lightning"
+
+    def test_select_best_candidate_split_name(self):
+        """Test that a card name split into two adjacent boxes is recombined.
+
+        Old-style cards (Mirage era) — e.g. 'Moss Diamond' — are read by OCR as
+        separate bounding boxes: 'Moss' (left) and 'Diamond' (right) on the same row.
+        The combined 'Moss Diamond' (11 chars) should outscore either part alone.
+        Also handles 's Diamond' (mana symbol bleed) by stripping leading non-uppercase.
+        """
+        processor = OCRProcessor()
+
+        # Same row (Y within 5px) → combined
+        candidates = [
+            {"text": "Moss",    "confidence": 0.985, "bbox": [[10, 20], [80, 20], [80, 40], [10, 40]]},
+            {"text": "Diamond", "confidence": 0.995, "bbox": [[90, 22], [200, 22], [200, 42], [90, 42]]},
+            {"text": "2",       "confidence": 0.924, "bbox": [[220, 18], [250, 18], [250, 38], [220, 38]]},
+        ]
+        best = processor._select_best_candidate(candidates, "top")
+        assert best["text"] == "Moss Diamond"
+
+        # "s Diamond" variant (mana symbol bleeds into text)
+        candidates2 = [
+            {"text": "Moss",      "confidence": 0.985, "bbox": [[10, 20], [80, 20], [80, 40], [10, 40]]},
+            {"text": "s Diamond", "confidence": 0.960, "bbox": [[90, 22], [200, 22], [200, 42], [90, 42]]},
+            {"text": "2",         "confidence": 0.924, "bbox": [[220, 18], [250, 18], [250, 38], [220, 38]]},
+        ]
+        best2 = processor._select_best_candidate(candidates2, "top")
+        assert best2["text"] == "Moss Diamond"
 
     def test_parse_ocr_result_empty(self):
         """Test parsing empty OCR result."""
@@ -260,7 +289,12 @@ class TestParseSetInfo:
         assert "SS2" in result["set_code_candidates"]
 
     def test_parse_set_info_candidates_list(self):
-        """Test that set_code_candidates contains all found candidates."""
+        """Test that set_code_candidates contains the primary Pattern 1 match.
+
+        When ONE is confidently identified via Pattern 1 (with collector number),
+        standalone codes like DMU are NOT added as candidates to avoid noise from
+        artist names, copyright text, or other OCR artifacts in the card bottom.
+        """
         processor = OCRProcessor()
         candidates = [
             {"text": "ONE 317", "confidence": 0.95, "bbox": None},
@@ -269,7 +303,8 @@ class TestParseSetInfo:
         result = processor._parse_set_info(candidates)
         assert result["set_code"] == "ONE"
         assert "ONE" in result["set_code_candidates"]
-        assert "DMU" in result["set_code_candidates"]
+        # DMU is not added: Pattern 6 broad scan is skipped when set_code is already found
+        assert "DMU" not in result["set_code_candidates"]
 
     def test_parse_set_info_empty_candidates(self):
         """Test empty candidates returns set_code_candidates as empty list."""
@@ -295,6 +330,27 @@ class TestParseSetInfo:
         result = processor._parse_set_info(candidates)
         # 2XM starts with digit, may not match pattern 1 but should be in candidates
         assert result["collector_number"] == "123"
+
+    def test_parse_set_info_code_en_concatenated_with_artist(self):
+        """Test 'CODE·ENARTISTNAME' extracts the set code when artist name is glued to EN.
+
+        Real MTG cards: OCR often concatenates 'RVR·EN' + 'DANSCOTT' (artist name)
+        into one token 'RVR·ENDANSCOTT'. Pattern 3 must match without final \\b.
+        Also ensures artist-derived noise ('ENWA', 'CHRI', 'ENDA') is NOT in candidates.
+        """
+        processor = OCRProcessor()
+
+        # "RVR·ENDANSCOTT" — artist Dan Scott
+        candidates = [{"text": "2/1 COOO7 RVR·ENDANSCOTT M&2O24Wizardsofthe Coast", "confidence": 0.85, "bbox": None}]
+        result = processor._parse_set_info(candidates)
+        assert result["set_code"] == "RVR"
+        assert result["set_code_candidates"] == ["RVR"]
+
+        # "RVR·ENWAYNEREYNOLDS" — artist Wayne Reynolds
+        candidates = [{"text": "2/1 COOO5 RVR·ENWAYNEREYNOLDS M&2O24Wizardsofthe Coast", "confidence": 0.85, "bbox": None}]
+        result = processor._parse_set_info(candidates)
+        assert result["set_code"] == "RVR"
+        assert result["set_code_candidates"] == ["RVR"]
 
 
     def test_parse_set_info_dirty_collector_number(self):

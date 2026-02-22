@@ -60,12 +60,14 @@ class OCRProcessor:
         self,
         image_bytes: bytes,
         region: str = "auto",
+        game: str | None = None,
     ) -> dict[str, Any]:
         """Extract text from an image.
 
         Args:
             image_bytes: Raw image bytes (JPEG, PNG, etc.)
             region: Region to focus on ("top", "bottom", "full", "auto")
+            game: Game identifier ("mtg", "lairen", etc.) for game-specific parsing
 
         Returns:
             Dict with:
@@ -83,12 +85,14 @@ class OCRProcessor:
             self._extract_text_sync,
             image_bytes,
             region,
+            game,
         )
 
     def _extract_text_sync(
         self,
         image_bytes: bytes,
         region: str,
+        game: str | None = None,
     ) -> dict[str, Any]:
         """Synchronous text extraction (runs in thread pool)."""
         self._ensure_initialized()
@@ -105,7 +109,7 @@ class OCRProcessor:
 
         # Handle multi-region (auto) mode
         if region == "auto":
-            return self._extract_multi_region(image, dimensions)
+            return self._extract_multi_region(image, dimensions, game=game)
 
         # Single region processing
         processed_image = self._preprocess(image, region)
@@ -139,7 +143,7 @@ class OCRProcessor:
 
         # Add set_info for bottom region
         if region == "bottom":
-            set_info = self._parse_set_info(candidates)
+            set_info = self._parse_set_info(candidates, game=game)
             response["set_info"] = set_info
 
         return response
@@ -200,12 +204,14 @@ class OCRProcessor:
         self,
         image: np.ndarray,
         dimensions: tuple[int, int],
+        game: str | None = None,
     ) -> dict[str, Any]:
         """Extract text from multiple regions (top and bottom).
 
         Args:
             image: OpenCV image (BGR)
             dimensions: Original image dimensions
+            game: Game identifier for game-specific parsing
 
         Returns:
             Dict with card name candidates and set_info
@@ -234,7 +240,7 @@ class OCRProcessor:
         print(f"[OCR] Bottom candidates: {[c['text'] for c in bottom_candidates]}", flush=True)
 
         # Parse set info from bottom candidates
-        set_info = self._parse_set_info(bottom_candidates)
+        set_info = self._parse_set_info(bottom_candidates, game=game)
         print(f"[OCR] Parsed set_info: {set_info}", flush=True)
 
         # Select best card name candidate
@@ -456,6 +462,7 @@ class OCRProcessor:
     def _parse_set_info(
         self,
         candidates: list[dict[str, Any]],
+        game: str | None = None,
     ) -> dict[str, Any]:
         """Parse set information from OCR candidates.
 
@@ -466,9 +473,11 @@ class OCRProcessor:
         - Standalone numbers (collector number only)
 
         Set codes can be alphanumeric (SS2, M21, 2XM, 10E, ONE, MOM).
+        For game="lairen", also detects Spanish set names ("Pacto S", "Trono", "Fund.", "Herman.").
 
         Args:
             candidates: OCR candidates from bottom region
+            game: Game identifier for game-specific patterns
 
         Returns:
             Dict with set_code, collector_number, set_code_candidates, and raw_text
@@ -490,13 +499,53 @@ class OCRProcessor:
         normalized_text = all_text.replace('·', ' ')
         print(f"[OCR] Normalized text: '{normalized_text}'", flush=True)
 
+        # LAIREN-SPECIFIC PATTERNS (run before MTG patterns)
+        if game == "lairen":
+            print(f"[OCR] Using Lairen TCG set detection mode", flush=True)
+            # Map text patterns found on Lairen cards to their set codes
+            lairen_set_patterns = [
+                (r'\b(Pacto)\s+([A-Za-z])\b', lambda m: f"Pacto {m.group(2).upper()}"),
+                (r'\b(Trono)\b', lambda _: "Trono"),
+                (r'\b(Fund)\.', lambda _: "Fund."),
+                (r'\b(Herman)\.', lambda _: "Herman."),
+                (r'\b(Herma[dn])\.?', lambda _: "Herman."),
+            ]
+            for pattern, name_fn in lairen_set_patterns:
+                match = re.search(pattern, all_text, re.IGNORECASE)
+                if match:
+                    set_name = name_fn(match)
+                    if set_name not in set_code_candidates:
+                        set_code_candidates.append(set_name)
+                    if not set_code:
+                        set_code = set_name
+                        print(f"[OCR] Found Lairen set: '{set_code}'", flush=True)
+
+            # Collector number for Lairen uses X/Y format — handled by Pattern 4 below
+            # Extract it now and return early (skip MTG-specific patterns)
+            slash_pattern = r'\b([0-9O][0-9O]{1,3})\s*/\s*[0-9O]{1,4}\b'
+            match = re.search(slash_pattern, normalized_text)
+            if match:
+                collector_number = self._normalize_collector_number(match.group(1))
+                print(f"[OCR] Found Lairen collector_number: {collector_number}", flush=True)
+
+            result = {
+                "set_code": set_code,
+                "collector_number": collector_number,
+                "set_code_candidates": set_code_candidates,
+                "raw_text": all_text,
+            }
+            print(f"[OCR] Final Lairen set_info result: {result}", flush=True)
+            return result
+
         # Extract set codes from concatenated tokens (e.g., "SS2ENDAARKEN" → ["SS2"])
         concat_candidates = self._extract_set_codes_from_concatenated(normalized_text)
         if concat_candidates:
             print(f"[OCR] Found candidates in concatenated text: {concat_candidates}", flush=True)
 
         # Pattern 1: Set code + number - "ONE 317", "SS2 4", "M21 123"
-        # Set codes can be alphanumeric (2-5 chars with at least one letter)
+        # Set codes can be alphanumeric (2-5 chars with at least one letter).
+        # Stop at the FIRST valid match: subsequent matches come from copyright/artist
+        # text and are noise (e.g. "WPN 2023", "FNM 2022" near ©-year text).
         mtg_dot_pattern = r'\b([A-Z0-9]{2,5})[\s·\-–—]+([0-9O][0-9O]{0,3})\b'
         for match in re.finditer(mtg_dot_pattern, normalized_text):
             potential_code = match.group(1)
@@ -509,6 +558,7 @@ class OCRProcessor:
                 if not set_code:
                     set_code = potential_code
                     collector_number = normalized_num
+                break  # First valid match is the most reliable; avoid noise from copyright text
 
         # Pattern 2: Code with dash - "LAI-001", "SS2-4"
         if not set_code:
@@ -526,9 +576,12 @@ class OCRProcessor:
                         set_code_candidates.append(potential_code)
 
         # Pattern 3: "SET·EN" pattern (language indicator)
-        # e.g., "ONE·EN", "SS2·EN" -> extract set code
+        # e.g., "ONE·EN", "SS2·EN" -> extract set code.
+        # NOTE: no final \b — handles "RVR·ENDANSCOTT" (artist name directly concatenated
+        # with language code by OCR, e.g. "RVR·EN" + "DANSCOTT" → "RVR·ENDANSCOTT").
+        # The middle dot (·) is specific to MTG card footers and never appears in card text.
         if not set_code:
-            mtg_en_pattern = r'\b([A-Z0-9]{2,5})·EN\b'
+            mtg_en_pattern = r'\b([A-Z0-9]{2,5})·EN'
             match = re.search(mtg_en_pattern, all_text)
             if match:
                 potential_code = match.group(1)
@@ -585,15 +638,31 @@ class OCRProcessor:
                     continue
 
         # Pattern 6: Standalone set code candidates (alphanumeric 2-5 chars)
-        # Collect all potential codes even if we already have one
-        alphanumeric_codes = re.findall(r'\b([A-Z][A-Z0-9]{1,4})\b', normalized_text)
-        # Also find codes starting with digit like "2XM", "10E"
-        alphanumeric_codes += re.findall(r'\b([0-9][A-Z][A-Z0-9]{0,3})\b', normalized_text)
-        # Add candidates extracted from concatenated tokens
-        alphanumeric_codes += concat_candidates
-        for code in alphanumeric_codes:
-            if self._is_valid_set_candidate(code) and code not in set_code_candidates:
-                set_code_candidates.append(code)
+        # Only do the broad scan when set_code is still unknown.
+        # MTG card bottoms contain many 2-5 char tokens (copyright, artist initials,
+        # watermarks) that happen to match real catalog set codes — adding them as
+        # candidates when we already have a confident match just creates false options.
+        if not set_code:
+            alphanumeric_codes = re.findall(r'\b([A-Z][A-Z0-9]{1,4})\b', normalized_text)
+            # Also find codes starting with digit like "2XM", "10E"
+            alphanumeric_codes += re.findall(r'\b([0-9][A-Z][A-Z0-9]{0,3})\b', normalized_text)
+            # Add candidates extracted from concatenated tokens
+            alphanumeric_codes += concat_candidates
+            for code in alphanumeric_codes:
+                if self._is_valid_set_candidate(code) and code not in set_code_candidates:
+                    set_code_candidates.append(code)
+        else:
+            # set_code already found — only consider concatenated-token extractions
+            # that contain at least one digit (e.g. "SS2ENDAARKEN" → "SS2").
+            # Pure-letter codes extracted from artist names ("CHRI" from "CHRISRAHN",
+            # "ENWA" from "ENWAYNEREYNOLDS", "ENDA" from "ENDANSCOTT") are noise.
+            for code in concat_candidates:
+                if (
+                    self._is_valid_set_candidate(code)
+                    and code not in set_code_candidates
+                    and any(c.isdigit() for c in code)
+                ):
+                    set_code_candidates.append(code)
 
         # If we still have no set_code but have candidates, use the first one
         if not set_code and set_code_candidates:
@@ -632,9 +701,56 @@ class OCRProcessor:
         if len(candidates) == 1:
             return candidates[0]
 
+        # For the top region, augment the pool with horizontal combinations.
+        # Old-style cards (Mirage era, etc.) split 2-word names into separate OCR
+        # bounding boxes — "Moss" + "Diamond" should score as "Moss Diamond".
+        scoring_pool = list(candidates)
+        if region == "top":
+            # Sort by horizontal position (left to right)
+            def _bbox_x(c: dict) -> float:
+                if c.get("bbox") and len(c["bbox"]) >= 1:
+                    return float(min(pt[0] for pt in c["bbox"]))
+                return 0.0
+
+            def _bbox_avg_y(c: dict) -> float:
+                if c.get("bbox") and len(c["bbox"]) >= 1:
+                    return float(sum(pt[1] for pt in c["bbox"]) / len(c["bbox"]))
+                return 0.0
+
+            sorted_by_x = sorted(candidates, key=_bbox_x)
+
+            # Try consecutive windows of 2 (pairs) and 3 (triples)
+            for window in (2, 3):
+                for start in range(len(sorted_by_x) - window + 1):
+                    parts = sorted_by_x[start : start + window]
+
+                    # Only combine candidates on the same horizontal row.
+                    # Threshold: avg-Y values must be within 30px of each other.
+                    y_vals = [_bbox_avg_y(p) for p in parts if p.get("bbox")]
+                    if len(y_vals) >= 2 and (max(y_vals) - min(y_vals)) > 30:
+                        continue
+
+                    # Normalize each part: strip leading non-uppercase chars
+                    # (e.g. "s Diamond" → "Diamond" when mana symbol bleeds in).
+                    norm_texts = []
+                    for p in parts:
+                        t = re.sub(r'^[^A-Z]+', '', p["text"]).strip()
+                        if len(t) >= 2:
+                            norm_texts.append(t)
+                    if len(norm_texts) != window:
+                        continue  # A part was empty after normalization — skip
+
+                    combined_text = " ".join(norm_texts)
+                    avg_conf = sum(p["confidence"] for p in parts) / len(parts)
+                    scoring_pool.append({
+                        "text": combined_text,
+                        "confidence": avg_conf,
+                        "bbox": parts[0]["bbox"],
+                    })
+
         # Score candidates
         scored = []
-        for c in candidates:
+        for c in scoring_pool:
             score = c["confidence"]
             text_len = len(c["text"])
 
