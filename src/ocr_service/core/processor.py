@@ -1,6 +1,7 @@
 """OCR processor using RapidOCR."""
 
 import asyncio
+import difflib
 import re
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
@@ -254,12 +255,17 @@ class OCRProcessor:
             confidence = 0.0
             print("[OCR] WARNING: No top candidates found!", flush=True)
 
+        # Detect language from the card name text
+        detected_language = self._detect_language(text) if text else "en"
+        print(f"[OCR] Detected language: '{detected_language}' from text: '{text}'", flush=True)
+
         return {
             "text": text,
             "confidence": confidence,
             "candidates": top_candidates,
             "dimensions": dimensions,
             "set_info": set_info,
+            "detected_language": detected_language,
         }
 
     def _preprocess(self, image: np.ndarray, region: str) -> np.ndarray:
@@ -502,6 +508,14 @@ class OCRProcessor:
         # LAIREN-SPECIFIC PATTERNS (run before MTG patterns)
         if game == "lairen":
             print(f"[OCR] Using Lairen TCG set detection mode", flush=True)
+
+            # Known Lairen set codes in the database (Spanish names)
+            lairen_set_codes = [
+                "ancestros", "cataclismo", "fundamentos", "hermandad",
+                "hermandad en berin", "imperio", "pacto secreto",
+                "profundidades", "trono compartido"
+            ]
+
             # Map text patterns found on Lairen cards to their set codes
             lairen_set_patterns = [
                 (r'\b(Pacto)\s+([A-Za-z])\b', lambda m: f"Pacto {m.group(2).upper()}"),
@@ -527,6 +541,47 @@ class OCRProcessor:
             if match:
                 collector_number = self._normalize_collector_number(match.group(1))
                 print(f"[OCR] Found Lairen collector_number: {collector_number}", flush=True)
+
+            # FUZZY MATCH for Lairen set codes if no set detected yet
+            if not set_code:
+                text_lower = all_text.lower()
+                # First: try substring match (exact)
+                for lairen_set in lairen_set_codes:
+                    if lairen_set in text_lower:
+                        set_code = lairen_set
+                        print(f"[OCR] Lairen set found via substring: '{set_code}'", flush=True)
+                        break
+
+                # Second: fuzzy match if no exact substring
+                if not set_code:
+                    # Get individual words and multi-word phrases from the OCR text
+                    text_words = text_lower.split()
+                    # Also try consecutive word pairs for multi-word set names
+                    for i in range(len(text_words) - 1):
+                        text_words.append(f"{text_words[i]} {text_words[i+1]}")
+                    # And triples for "hermandad en berin"
+                    for i in range(len(text_words) - 2):
+                        text_words.append(f"{text_words[i]} {text_words[i+1]} {text_words[i+2]}")
+
+                    best_match = None
+                    best_ratio = 0.0
+                    for word in text_words:
+                        if len(word) < 4:  # Skip very __REDACTADO_INTERNAL_API_SECRET__ words
+                            continue
+                        matches = difflib.get_close_matches(word, lairen_set_codes, n=1, cutoff=0.6)
+                        if matches:
+                            # Calculate actual ratio for the match
+                            ratio = difflib.SequenceMatcher(None, word, matches[0]).ratio()
+                            if ratio > best_ratio:
+                                best_ratio = ratio
+                                best_match = matches[0]
+
+                    if best_match:
+                        set_code = best_match
+                        print(f"[OCR] Lairen set found via fuzzy match: '{set_code}' (ratio: {best_ratio:.2f})", flush=True)
+
+            if set_code and set_code not in set_code_candidates:
+                set_code_candidates.append(set_code)
 
             result = {
                 "set_code": set_code,
@@ -604,19 +659,28 @@ class OCRProcessor:
         # Pre-clean tokens: strip non-OCR-digit chars from edges of mostly-digit tokens
         # e.g., "ROl56" → "Ol56" (R is not an OCR digit), then normalize → "156"
         # Requirements: token >= 4 chars, >= 3 OCR-digit chars (avoids "all" → "ll" → "11")
+        #
+        # Two separate sets with different roles:
+        #   ocr_digit_chars  — broad set for counting (includes o, s, z which OCR mistakes
+        #                       for 0, 5, 2 respectively); determines if a token is "mostly digits"
+        #   strip_boundary_chars — strict set for edge stripping; only unambiguous digit
+        #                          substitutes (O, l, I, |) so that common letters like 'o' in
+        #                          "Coast" do not stop the strip too early (e.g. "Coast3O4"
+        #                          must strip to "3O4", not "oast3O4")
         ocr_digit_chars = set('0123456789OoIl|ZzSs')
+        strip_boundary_chars = set('0123456789OlI|')
         cleaned_tokens = []
         for token in normalized_text.split():
             if len(token) < 4:
                 continue
             ocr_count = sum(1 for c in token if c in ocr_digit_chars)
             if ocr_count >= 3 and ocr_count >= len(token) * 0.5:
-                # Strip leading/trailing chars that aren't OCR-digits
+                # Strip leading/trailing chars that aren't strict OCR-digits
                 start = 0
-                while start < len(token) and token[start] not in ocr_digit_chars:
+                while start < len(token) and token[start] not in strip_boundary_chars:
                     start += 1
                 end = len(token)
-                while end > start and token[end - 1] not in ocr_digit_chars:
+                while end > start and token[end - 1] not in strip_boundary_chars:
                     end -= 1
                 stripped = token[start:end]
                 if stripped and len(stripped) >= 3 and stripped != token:
@@ -785,3 +849,57 @@ class OCRProcessor:
 
         print(f"[OCR] Winner: '{scored[0][1]['text']}' with score {scored[0][0]:.3f}", flush=True)
         return scored[0][1]
+
+    def _detect_language(self, text: str) -> str:
+        """Detect card language from OCR text via Unicode character analysis.
+
+        Uses a fast heuristic approach based on Unicode character ranges and
+        language-specific accent characters. No external dependencies required.
+
+        Args:
+            text: OCR text from card name region
+
+        Returns:
+            ISO 639-1 language code: 'en', 'es', 'fr', 'de', 'it', 'pt',
+            'ja', 'ko', 'ru'. Falls back to 'en' if uncertain.
+        """
+        if not text:
+            return "en"
+
+        # Fast heuristic: check for non-Latin scripts first
+        if any('\u3000' <= c <= '\u9fff' for c in text):
+            return 'ja'  # CJK Unified Ideographs / Japanese
+        if any('\uac00' <= c <= '\ud7a3' for c in text):
+            return 'ko'  # Korean Hangul
+        if any('\u0400' <= c <= '\u04ff' for c in text):
+            return 'ru'  # Cyrillic
+
+        # Latin variants: check for accented characters common in each language.
+        # Priority order matters — more specific checks run first.
+        chars = set(text)
+
+        # Spanish: acute accents + ñ + inverted punctuation.
+        # Note: Ü (capital) is excluded — it belongs to German, not Spanish.
+        if chars & {'ñ', 'Ñ', '¡', '¿', 'á', 'é', 'í', 'ó', 'ú', 'ü',
+                    'Á', 'É', 'Í', 'Ó', 'Ú'}:
+            return 'es'
+
+        # French: circumflex + tréma + cédille + ligature.
+        # Excludes à/è/ù (shared with Italian — Italian checked next).
+        if chars & {'â', 'ê', 'ë', 'î', 'ï', 'ô', 'û', 'ÿ', 'œ', 'Œ',
+                    'ç', 'Ç', 'Â', 'Ê', 'Ë', 'Î', 'Ï', 'Ô', 'Û'}:
+            return 'fr'
+
+        # German: umlauts + eszett (Ü kept here — removed from Spanish above).
+        if chars & {'ä', 'ö', 'ü', 'ß', 'Ä', 'Ö', 'Ü'}:
+            return 'de'
+
+        # Italian: grave accents (à, è, ì, ò, ù). ì and ò are uniquely Italian.
+        if chars & {'à', 'è', 'ì', 'ò', 'ù', 'À', 'È', 'Ì', 'Ò', 'Ù'}:
+            return 'it'
+
+        # Portuguese: nasal vowels ã, õ
+        if chars & {'ã', 'õ', 'Ã', 'Õ'}:
+            return 'pt'
+
+        return 'en'

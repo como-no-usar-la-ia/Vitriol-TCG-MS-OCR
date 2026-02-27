@@ -62,6 +62,10 @@ class OCRResponse(BaseModel):
         None,
         description="Set information extracted from bottom region (only when region=auto)",
     )
+    detected_language: str | None = Field(
+        None,
+        description="Detected card language ISO code (en, es, fr, de, it, pt, ja, ko, ru). Only set when region=auto.",
+    )
 
 
 class OCRErrorResponse(BaseModel):

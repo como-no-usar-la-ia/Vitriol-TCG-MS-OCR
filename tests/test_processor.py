@@ -385,6 +385,93 @@ class TestParseSetInfo:
         result = processor._parse_set_info(candidates)
         assert result["collector_number"] == "124"
 
+    def test_parse_set_info_coast_concatenated_collector_number(self):
+        """collector_number is extracted from 'Coast3O4' (retro-frame card footer).
+
+        Retro-frame cards (e.g. Ravnica Remastered) print 'Wizards of the Coast 304'
+        without a set code. OCR merges the last word with the number: 'Coast3O4'.
+        The pre-cleaning strip must not stop at the 'o' in 'Coast' (which is also
+        an OCR-digit substitute) — it must use a strict boundary set so that only
+        unambiguous digit characters anchor the strip.
+        """
+        processor = OCRProcessor()
+        candidates = [{"text": "TM&2O24Wizardsofthe Coast3O4", "confidence": 0.85, "bbox": None}]
+        result = processor._parse_set_info(candidates)
+        assert result["set_code"] is None
+        assert result["collector_number"] == "304"
+
+
+class TestDetectLanguage:
+    """Tests for _detect_language heuristic."""
+
+    def test_detect_language_english_fallback(self):
+        """ASCII-only text returns 'en'."""
+        processor = OCRProcessor()
+        assert processor._detect_language("Lightning Bolt") == "en"
+        assert processor._detect_language("Shivan Dragon") == "en"
+
+    def test_detect_language_spanish(self):
+        """Spanish accents and ñ trigger 'es'."""
+        processor = OCRProcessor()
+        assert processor._detect_language("Dragón de Shivan") == "es"
+        assert processor._detect_language("Relámpago de la Montaña") == "es"
+        assert processor._detect_language("Cañón") == "es"
+
+    def test_detect_language_french(self):
+        """French circumflex/tréma/cédille characters trigger 'fr'."""
+        processor = OCRProcessor()
+        # â, ê, ç etc. are French-specific (not shared with Spanish/Italian)
+        assert processor._detect_language("Châtiment") == "fr"          # â
+        assert processor._detect_language("Foudre") == "en"              # no accents → en
+        assert processor._detect_language("Dragon de Shiv'ân") == "fr"  # â
+        # ç triggers French (cédille)
+        assert processor._detect_language("Maçon") == "fr"               # ç
+
+    def test_detect_language_german(self):
+        """German umlauts and ß trigger 'de'."""
+        processor = OCRProcessor()
+        assert processor._detect_language("Blitz") == "en"       # no umlauts → en
+        assert processor._detect_language("Blitzschlag") == "en"
+        assert processor._detect_language("Bergdrachen") == "en"
+        # Ü is German (removed from Spanish set)
+        assert processor._detect_language("Übelkeit") == "de"    # Ü → de
+        assert processor._detect_language("Schloßberg") == "de"  # ß → de
+        assert processor._detect_language("Bärenkraft") == "de"  # ä → de
+
+    def test_detect_language_italian(self):
+        """Italian grave accents trigger 'it'."""
+        processor = OCRProcessor()
+        assert processor._detect_language("Fulmine") == "en"           # no accents
+        assert processor._detect_language("Drago di Shivàn") == "it"  # à → it
+        assert processor._detect_language("Signorì") == "it"           # ì → it (uniquely Italian)
+
+    def test_detect_language_portuguese(self):
+        """Portuguese nasal vowels ã/õ trigger 'pt'."""
+        processor = OCRProcessor()
+        assert processor._detect_language("Dragão de Shivan") == "pt"  # ã → pt
+        assert processor._detect_language("Relâmpago") == "fr"          # â → French
+
+    def test_detect_language_japanese(self):
+        """CJK characters trigger 'ja'."""
+        processor = OCRProcessor()
+        assert processor._detect_language("シヴァン竜") == "ja"
+        assert processor._detect_language("稲妻") == "ja"
+
+    def test_detect_language_korean(self):
+        """Korean Hangul triggers 'ko'."""
+        processor = OCRProcessor()
+        assert processor._detect_language("번개") == "ko"
+
+    def test_detect_language_russian(self):
+        """Cyrillic triggers 'ru'."""
+        processor = OCRProcessor()
+        assert processor._detect_language("Молния") == "ru"
+
+    def test_detect_language_empty_string(self):
+        """Empty text returns 'en' without error."""
+        processor = OCRProcessor()
+        assert processor._detect_language("") == "en"
+
 
 class TestDetectCardRegion:
     """Tests for card border detection."""
