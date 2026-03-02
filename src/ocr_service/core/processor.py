@@ -389,6 +389,14 @@ class OCRProcessor:
         # Remove common OCR artifacts for card names (after space fixes)
         text = text.replace("|", "I").replace("0", "O").replace("1", "l")
 
+        # Fix OCR confusion: 6 → ó in Spanish text context
+        # RapidOCR often misreads ó as 6 when followed by a letter
+        # "infecci6n" → "infección", "acci6n" → "acción"
+        text = re.sub(r'([aeiouAEIOU])6([a-zA-Z])', r'\1ó\2', text)
+
+        # Fix creature stats: l/l → 1/1 (OCR confuses __REDACTADO_PASSWORDS__ L with 1)
+        text = re.sub(r'\bl/l\b', '1/1', text)
+
         return text.strip()
 
     def _clean_text_for_set(self, text: str) -> str:
@@ -505,6 +513,19 @@ class OCRProcessor:
         normalized_text = all_text.replace('·', ' ')
         print(f"[OCR] Normalized text: '{normalized_text}'", flush=True)
 
+        # AUTO-DETECT Lairen TCG if game not specified
+        # This allows Flutter app to skip sending game parameter
+        if game is None:
+            text_lower = all_text.lower()
+            lairen_keywords = [
+                "lairen", "trono", "pacto secreto", "pacto", "fundamentos",
+                "fund.", "hermandad", "herman.", "ancestros", "cataclismo",
+                "imperio", "profundidades"
+            ]
+            if any(kw in text_lower for kw in lairen_keywords):
+                game = "lairen"
+                print(f"[OCR] Auto-detected Lairen TCG from text content", flush=True)
+
         # LAIREN-SPECIFIC PATTERNS (run before MTG patterns)
         if game == "lairen":
             print(f"[OCR] Using Lairen TCG set detection mode", flush=True)
@@ -534,13 +555,15 @@ class OCRProcessor:
                         set_code = set_name
                         print(f"[OCR] Found Lairen set: '{set_code}'", flush=True)
 
-            # Collector number for Lairen uses X/Y format — handled by Pattern 4 below
-            # Extract it now and return early (skip MTG-specific patterns)
-            slash_pattern = r'\b([0-9O][0-9O]{1,3})\s*/\s*[0-9O]{1,4}\b'
+            # Collector number for Lairen uses X/Y format
+            # Extract and normalize BOTH numbers (e.g., "l5/l2l" → "15/21")
+            slash_pattern = r'\b([0-9OlI]{1,3})\s*/\s*([0-9OlI]{1,4})\b'
             match = re.search(slash_pattern, normalized_text)
             if match:
-                collector_number = self._normalize_collector_number(match.group(1))
-                print(f"[OCR] Found Lairen collector_number: {collector_number}", flush=True)
+                num1 = self._normalize_collector_number(match.group(1))
+                num2 = self._normalize_collector_number(match.group(2))
+                collector_number = num1
+                print(f"[OCR] Found Lairen collector_number: {collector_number} (total: {num2})", flush=True)
 
             # FUZZY MATCH for Lairen set codes if no set detected yet
             if not set_code:
