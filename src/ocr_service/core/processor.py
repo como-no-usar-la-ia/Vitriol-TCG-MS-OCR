@@ -255,9 +255,15 @@ class OCRProcessor:
             confidence = 0.0
             print("[OCR] WARNING: No top candidates found!", flush=True)
 
-        # Detect language from the card name text
-        detected_language = self._detect_language(text) if text else "en"
-        print(f"[OCR] Detected language: '{detected_language}' from text: '{text}'", flush=True)
+        # Detectar idioma: el footer "SET·LANG" es la fuente más confiable para MTG.
+        # El heurístico Unicode se usa solo como fallback cuando el footer no tiene idioma.
+        footer_language = set_info.get("footer_language") if set_info else None
+        if footer_language:
+            detected_language = footer_language
+            print(f"[OCR] Detected language from footer: '{detected_language}'", flush=True)
+        else:
+            detected_language = self._detect_language(text) if text else "en"
+            print(f"[OCR] Detected language (heuristic): '{detected_language}' from text: '{text}'", flush=True)
 
         return {
             "text": text,
@@ -653,21 +659,38 @@ class OCRProcessor:
                     if potential_code not in set_code_candidates:
                         set_code_candidates.append(potential_code)
 
-        # Pattern 3: "SET·EN" pattern (language indicator)
-        # e.g., "ONE·EN", "SS2·EN" -> extract set code.
+        # Pattern 3: "SET·LANG" pattern (language indicator)
+        # e.g., "ONE·EN", "SS2·ES", "RVR·FR" -> extract set code and language.
         # NOTE: no final \b — handles "RVR·ENDANSCOTT" (artist name directly concatenated
         # with language code by OCR, e.g. "RVR·EN" + "DANSCOTT" → "RVR·ENDANSCOTT").
         # The middle dot (·) is specific to MTG card footers and never appears in card text.
-        if not set_code:
-            mtg_en_pattern = r'\b([A-Z0-9]{2,5})·EN'
-            match = re.search(mtg_en_pattern, all_text)
-            if match:
-                potential_code = match.group(1)
-                if self._is_valid_set_candidate(potential_code):
-                    print(f"[OCR] Found '·EN' pattern: {potential_code}", flush=True)
-                    set_code = potential_code
-                    if potential_code not in set_code_candidates:
-                        set_code_candidates.append(potential_code)
+        # Mapping de códigos MTG → ISO 639-1 usados en la plataforma:
+        _MTG_FOOTER_LANG_MAP = {
+            "EN": "en", "ES": "es", "FR": "fr", "DE": "de",
+            "IT": "it", "PT": "pt", "JA": "ja", "JP": "ja",
+            "KO": "ko", "KR": "ko", "RU": "ru",
+            "CS": "zhs", "CT": "zht",
+        }
+        footer_language: str | None = None
+        # Buscar siempre el patrón ·LANG para detectar idioma, independientemente de
+        # si ya se encontró el set_code por otro patrón.
+        # Solo 2 chars: todos los códigos de idioma MTG son 2 letras (EN, ES, FR, DE...).
+        # Con {2} exacto, "RVR·ENDANSCOTT" captura "EN" correctamente (no "END").
+        mtg_lang_pattern = r'\b([A-Z0-9]{2,5})·([A-Z]{2})'
+        lang_match = re.search(mtg_lang_pattern, all_text)
+        if lang_match:
+            full_lang_code = lang_match.group(2)
+            if full_lang_code in _MTG_FOOTER_LANG_MAP:
+                footer_language = _MTG_FOOTER_LANG_MAP[full_lang_code]
+                print(f"[OCR] Detected footer language: '·{full_lang_code}' → '{footer_language}'", flush=True)
+                # Si además el set_code aún no fue encontrado, aprovecharlo
+                if not set_code:
+                    potential_code = lang_match.group(1)
+                    if self._is_valid_set_candidate(potential_code):
+                        set_code = potential_code
+                        if potential_code not in set_code_candidates:
+                            set_code_candidates.append(potential_code)
+                        print(f"[OCR] Found '·{full_lang_code}' set_code: {potential_code}", flush=True)
 
         # Pattern 4: Number with slash "317/200" - collector number
         if not collector_number:
@@ -761,6 +784,7 @@ class OCRProcessor:
             "collector_number": collector_number,
             "set_code_candidates": set_code_candidates,
             "raw_text": all_text,
+            "footer_language": footer_language,
         }
         print(f"[OCR] Final set_info result: {result}", flush=True)
         return result
