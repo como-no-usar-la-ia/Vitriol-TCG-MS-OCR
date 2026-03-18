@@ -1,30 +1,98 @@
-"""OCR processor using RapidOCR."""
+"""OCR processor con Tesseract (primario) y RapidOCR (fallback)."""
 
 import asyncio
 import difflib
+import logging
 import re
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import Any
 
 import cv2
 import numpy as np
-from rapidocr_onnxruntime import RapidOCR
 
 from ocr_service.config import get_settings
 
+# Tesseract: motor primario (rápido en CPU)
+_TESSERACT_AVAILABLE = False
+try:
+    import pytesseract
+    # Verificar que el binario existe
+    if shutil.which("tesseract"):
+        _TESSERACT_AVAILABLE = True
+except ImportError:
+    pass
+
+# RapidOCR: fallback (más preciso con fuentes fantasy, pero más lento)
+_RAPIDOCR_AVAILABLE = False
+try:
+    from rapidocr_onnxruntime import RapidOCR
+    _RAPIDOCR_AVAILABLE = True
+except ImportError:
+    pass
+
+if not _TESSERACT_AVAILABLE and not _RAPIDOCR_AVAILABLE:
+    raise ImportError("Se necesita al menos un motor OCR: tesseract-ocr o rapidocr-onnxruntime")
+
+logger = logging.getLogger(__name__)
 settings = get_settings()
 
-# Thread pool for CPU-bound OCR processing
-_executor = ThreadPoolExecutor(max_workers=2)
+# Thread pool para procesamiento OCR CPU-bound
+_executor = ThreadPoolExecutor(max_workers=4)
 
-# Common OCR character-to-digit corrections for collector numbers
+# Correcciones comunes de caracteres OCR para collector numbers
 _OCR_DIGIT_CORRECTIONS = {
     'O': '0', 'o': '0',
     'l': '1', 'I': '1', '|': '1',
     'Z': '2', 'z': '2',
     'S': '5', 's': '5',
 }
+
+# --- Regex compiladas a nivel de módulo (evita recompilar por request) ---
+_RE_SET_NUM = re.compile(r'\b([A-Z0-9]{2,5})[\s·\-–—]+([0-9O][0-9O]{0,3})\b')
+_RE_DASH = re.compile(r'\b([A-Z0-9]{2,5})[\-–—]([0-9O][0-9O]{0,3})\b')
+_RE_LANG_FOOTER = re.compile(r'\b([A-Z0-9]{2,5})·([A-Z]{2})')
+_RE_SLASH_NUM = re.compile(r'\b([0-9O][0-9O]{1,3})\s*/\s*[0-9O]{1,4}\b')
+_RE_STANDALONE_NUM = re.compile(r'\b([0-9OlI][0-9OlI]{1,3})\b')
+_RE_ALPHA_CODE = re.compile(r'\b([A-Z][A-Z0-9]{1,4})\b')
+_RE_DIGIT_CODE = re.compile(r'\b([0-9][A-Z][A-Z0-9]{0,3})\b')
+_RE_CONCAT_LETTER_DIGIT = re.compile(r'^([A-Z]{1,4}\d{1,2})(?=[A-Z])')
+_RE_CONCAT_DIGIT_LETTER = re.compile(r'^(\d{1,2}[A-Z]{1,3})(?=[A-Z\d])')
+_RE_CONCAT_PURE_LETTER = re.compile(r'^([A-Z]{2,4})(?=\d|[A-Z]{2})')
+_RE_LAIREN_SLASH = re.compile(r'\b([0-9OlI]{1,3})\s*/\s*([0-9OlI]{1,4})\b')
+_RE_PUNCT_SPACE = re.compile(r'([,;:])([A-Za-z])')
+_RE_CAMEL_SPLIT = re.compile(r'([a-z])([A-Z])')
+_RE_SPANISH_O = re.compile(r'([aeiouAEIOU])6([a-zA-Z])')
+
+# Mapa de códigos de idioma MTG footer → ISO 639-1
+_MTG_FOOTER_LANG_MAP = {
+    "EN": "en", "ES": "es", "FR": "fr", "DE": "de",
+    "IT": "it", "PT": "pt", "JA": "ja", "JP": "ja",
+    "KO": "ko", "KR": "ko", "RU": "ru",
+    "CS": "zhs", "CT": "zht",
+}
+
+# Constantes Lairen TCG
+_LAIREN_SET_CODES = [
+    "ancestros", "cataclismo", "fundamentos", "hermandad",
+    "hermandad en berin", "imperio", "pacto secreto",
+    "profundidades", "trono compartido",
+]
+
+_LAIREN_SET_PATTERNS = [
+    (re.compile(r'\b(Pacto)\s+([A-Za-z])\b', re.IGNORECASE), lambda m: f"Pacto {m.group(2).upper()}"),
+    (re.compile(r'\b(Trono)\b', re.IGNORECASE), lambda _: "Trono"),
+    (re.compile(r'\b(Fund)\.', re.IGNORECASE), lambda _: "Fund."),
+    (re.compile(r'\b(Herman)\.', re.IGNORECASE), lambda _: "Herman."),
+    (re.compile(r'\b(Herma[dn])\.?', re.IGNORECASE), lambda _: "Herman."),
+]
+
+_LAIREN_KEYWORDS = [
+    "lairen", "trono", "pacto secreto", "pacto", "fundamentos",
+    "fund.", "hermandad", "herman.", "ancestros", "cataclismo",
+    "imperio", "profundidades",
+]
 
 
 @lru_cache
@@ -34,15 +102,26 @@ def get_ocr_processor() -> "OCRProcessor":
 
 
 class OCRProcessor:
-    """OCR processor using RapidOCR with ONNX Runtime."""
+    """OCR processor con Tesseract (primario) y RapidOCR (fallback)."""
 
     def __init__(self) -> None:
-        """Initialize the OCR processor."""
-        # Initialize RapidOCR with default settings
-        # Uses PP-OCRv4 models (downloaded automatically on first use)
-        self._ocr = RapidOCR()
-        self._backend = "RapidOCR-ONNX"
+        """Inicializar el procesador OCR."""
+        self._rapidocr = None
         self._initialized = False
+
+        if _TESSERACT_AVAILABLE:
+            self._backend = "Tesseract"
+            logger.info("Using Tesseract OCR engine")
+        elif _RAPIDOCR_AVAILABLE:
+            self._rapidocr = RapidOCR()
+            self._backend = "RapidOCR-ONNX"
+            logger.info("Tesseract not available, using RapidOCR fallback")
+        else:
+            raise RuntimeError("No OCR engine available")
+
+        # Inicializar RapidOCR también si está disponible (para fallback)
+        if _RAPIDOCR_AVAILABLE and self._rapidocr is None:
+            self._rapidocr = RapidOCR()
 
     @property
     def backend(self) -> str:
@@ -50,12 +129,125 @@ class OCRProcessor:
         return self._backend
 
     def _ensure_initialized(self) -> None:
-        """Lazily initialize OCR models."""
-        if not self._initialized:
-            # Force model loading by running a dummy inference
+        """Inicializar modelos lazily."""
+        if self._initialized:
+            return
+        if self._rapidocr is not None:
             dummy = np.zeros((100, 100, 3), dtype=np.uint8)
-            self._ocr(dummy)
-            self._initialized = True
+            self._rapidocr(dummy)
+        if _TESSERACT_AVAILABLE:
+            # Verificar que Tesseract responde
+            try:
+                pytesseract.get_tesseract_version()
+            except Exception:
+                logger.warning("Tesseract binary check failed")
+        self._initialized = True
+
+    def _ocr_tesseract(self, image: np.ndarray) -> list[dict[str, Any]]:
+        """Ejecutar OCR con Tesseract. Retorna lista de candidatos."""
+        if len(image.shape) == 3:
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        else:
+            gray = image
+
+        # PSM 6: uniform block of text — la región top de una carta tiene
+        # el nombre + a veces tipo/costo de mana como líneas separadas.
+        # PSM 7 (single line) es demasiado restrictivo y pierde texto.
+        data = pytesseract.image_to_data(
+            gray,
+            output_type=pytesseract.Output.DICT,
+            config="--psm 6 --oem 3",
+        )
+
+        candidates = []
+        n_boxes = len(data['text'])
+        for i in range(n_boxes):
+            text = data['text'][i].strip()
+            conf = int(data['conf'][i])
+
+            if not text or conf < 0:
+                continue
+
+            # Convertir confianza de 0-100 a 0-1
+            confidence = conf / 100.0
+
+            if confidence < settings.min_confidence:
+                continue
+
+            # Construir bbox como lista de 4 puntos [[x1,y1], [x2,y2], [x3,y3], [x4,y4]]
+            x, y, w, h = data['left'][i], data['top'][i], data['width'][i], data['height'][i]
+            bbox = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+
+            candidates.append({
+                "text": text,
+                "confidence": confidence,
+                "bbox": bbox,
+            })
+
+        return candidates
+
+    def _ocr_tesseract_multiline(self, image: np.ndarray) -> list[dict[str, Any]]:
+        """Ejecutar OCR con Tesseract en modo multi-línea (para set info)."""
+        if len(image.shape) == 3:
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        else:
+            gray = image
+
+        data = pytesseract.image_to_data(
+            gray,
+            output_type=pytesseract.Output.DICT,
+            config="--psm 6 --oem 3",  # PSM 6: uniform block of text
+        )
+
+        candidates = []
+        n_boxes = len(data['text'])
+        for i in range(n_boxes):
+            text = data['text'][i].strip()
+            conf = int(data['conf'][i])
+            if not text or conf < 0:
+                continue
+            confidence = conf / 100.0
+            if confidence < settings.min_confidence:
+                continue
+
+            x, y, w, h = data['left'][i], data['top'][i], data['width'][i], data['height'][i]
+            bbox = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+            candidates.append({"text": text, "confidence": confidence, "bbox": bbox})
+
+        return candidates
+
+    def _run_ocr(self, image: np.ndarray, region: str = "top") -> tuple[list | None, Any]:
+        """Ejecutar OCR con el motor disponible. Retorna formato RapidOCR-compatible."""
+        if _TESSERACT_AVAILABLE:
+            try:
+                if region == "top":
+                    raw_candidates = self._ocr_tesseract(image)
+                else:
+                    raw_candidates = self._ocr_tesseract_multiline(image)
+
+                if raw_candidates:
+                    result = []
+                    for c in raw_candidates:
+                        bbox_array = np.array(c["bbox"], dtype=np.float32)
+                        result.append([bbox_array, c["text"], c["confidence"]])
+                    return result, None
+
+                # Tesseract no encontró nada → fallback a RapidOCR
+                if self._rapidocr is not None:
+                    logger.debug("Tesseract returned no results, trying RapidOCR fallback")
+                    return self._rapidocr(image)
+
+                return None, None
+
+            except Exception:
+                # Error de Tesseract (imagen corrupta, timeout, etc.) → fallback
+                if self._rapidocr is not None:
+                    logger.warning("Tesseract failed, falling back to RapidOCR", exc_info=True)
+                    return self._rapidocr(image)
+                raise
+
+        # Solo RapidOCR disponible
+        return self._rapidocr(image)
 
     async def extract_text(
         self,
@@ -116,7 +308,7 @@ class OCRProcessor:
         processed_image = self._preprocess(image, region)
 
         # Run OCR
-        result, elapse = self._ocr(processed_image)
+        result, elapse = self._run_ocr(processed_image, region)
 
         # Parse results
         candidates = self._parse_ocr_result(result)
@@ -150,17 +342,10 @@ class OCRProcessor:
         return response
 
     def _detect_card_region(self, image: np.ndarray) -> np.ndarray:
-        """Detect card borders and crop to card area.
+        """Detectar bordes de la carta y recortar al área de la carta.
 
-        Uses edge detection and contour analysis to find the largest
-        rectangular region in the image (the card).
-
-        Args:
-            image: OpenCV image (BGR)
-
-        Returns:
-            Cropped image containing just the card, or original if no card detected
-
+        Usa detección de bordes y análisis de contornos para encontrar la región
+        rectangular más grande en la imagen (la carta).
         """
         height, width = image.shape[:2]
         image_area = height * width
@@ -169,7 +354,6 @@ class OCRProcessor:
         blurred = cv2.GaussianBlur(gray, (5, 5), 0)
         edges = cv2.Canny(blurred, 50, 150)
 
-        # Dilate edges to close gaps
         kernel = np.ones((3, 3), np.uint8)
         edges = cv2.dilate(edges, kernel, iterations=1)
 
@@ -184,21 +368,55 @@ class OCRProcessor:
             if area > max_area:
                 peri = cv2.arcLength(contour, True)
                 approx = cv2.approxPolyDP(contour, 0.02 * peri, True)
-                if 4 <= len(approx) <= 6:  # Allow slight imperfection
+                if 4 <= len(approx) <= 6:
                     max_area = area
                     best_contour = approx
 
         if best_contour is not None:
             x, y, w, h = cv2.boundingRect(best_contour)
-            # Validate aspect ratio: portrait only (5:7 ± tolerance)
-            # Landscape (1.1+) is excluded because it matches internal text boxes
             aspect = w / h if h > 0 else 0
             contour_area = w * h
             if 0.5 <= aspect <= 0.95 and contour_area >= image_area * 0.80:
-                print(f"[OCR] Card detected: {w}x{h} at ({x},{y}), aspect={aspect:.2f}", flush=True)
+                logger.debug("Card detected: %dx%d at (%d,%d), aspect=%.2f", w, h, x, y, aspect)
                 return image[y:y+h, x:x+w]
 
-        print("[OCR] No card border detected, using full image", flush=True)
+        logger.debug("No card border detected, using full image")
+        return image
+
+    def _enhance_image(self, image: np.ndarray) -> np.ndarray:
+        """Aplicar resize + CLAHE a la imagen completa una sola vez.
+
+        Retorna imagen BGR mejorada lista para cropear por región.
+        """
+        height, width = image.shape[:2]
+
+        max_dim = max(width, height)
+        if max_dim > settings.max_image_width:
+            scale = settings.max_image_width / max_dim
+            new_width = int(width * scale)
+            new_height = int(height * scale)
+            image = cv2.resize(image, (new_width, new_height), interpolation=cv2.INTER_AREA)
+
+        if len(image.shape) == 3:
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        else:
+            gray = image
+
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        enhanced = clahe.apply(gray)
+
+        return cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)
+
+    def _crop_region(self, image: np.ndarray, region: str) -> np.ndarray:
+        """Cropear una región de la imagen ya mejorada."""
+        if region == "top":
+            crop_height = int(image.shape[0] * settings.crop_top_ratio)
+            logger.debug("Top crop: 0 to %dpx (ratio=%.2f)", crop_height, settings.crop_top_ratio)
+            return image[:crop_height, :]
+        if region == "bottom":
+            crop_start = int(image.shape[0] * 0.65)
+            logger.debug("Bottom crop: %d to %dpx (65%%-100%%)", crop_start, image.shape[0])
+            return image[crop_start:, :]
         return image
 
     def _extract_multi_region(
@@ -207,63 +425,56 @@ class OCRProcessor:
         dimensions: tuple[int, int],
         game: str | None = None,
     ) -> dict[str, Any]:
-        """Extract text from multiple regions (top and bottom).
-
-        Args:
-            image: OpenCV image (BGR)
-            dimensions: Original image dimensions
-            game: Game identifier for game-specific parsing
-
-        Returns:
-            Dict with card name candidates and set_info
-
-        """
+        """Extraer texto de múltiples regiones (top y bottom) en paralelo."""
         height, width = image.shape[:2]
-        print(f"[OCR] Processing image {width}x{height} with multi-region mode", flush=True)
+        logger.debug("Processing image %dx%d with multi-region mode", width, height)
 
-        # Detect and crop to card region before processing
         image = self._detect_card_region(image)
         height, width = image.shape[:2]
-        print(f"[OCR] After card detection: {width}x{height}", flush=True)
+        logger.debug("After card detection: %dx%d", width, height)
 
-        # Process top region (card name)
-        top_processed = self._preprocess(image, "top")
-        print(f"[OCR] Top region cropped to {top_processed.shape[1]}x{top_processed.shape[0]}", flush=True)
-        top_result, _ = self._ocr(top_processed)
+        # CLAHE una sola vez sobre la imagen completa, luego cropear
+        enhanced = self._enhance_image(image)
+
+        top_region = self._crop_region(enhanced, "top")
+        bottom_region = self._crop_region(enhanced, "bottom")
+        logger.debug("Top region: %dx%d, Bottom region: %dx%d",
+                      top_region.shape[1], top_region.shape[0],
+                      bottom_region.shape[1], bottom_region.shape[0])
+
+        # OCR en paralelo para top y bottom
+        with ThreadPoolExecutor(max_workers=2) as region_pool:
+            top_future = region_pool.submit(self._run_ocr, top_region, "top")
+            bottom_future = region_pool.submit(self._run_ocr, bottom_region, "bottom")
+            top_result, _ = top_future.result()
+            bottom_result, _ = bottom_future.result()
+
         top_candidates = self._parse_ocr_result(top_result)
-        print(f"[OCR] Top candidates: {[c['text'] for c in top_candidates]}", flush=True)
-
-        # Process bottom region (set info)
-        bottom_processed = self._preprocess(image, "bottom")
-        print(f"[OCR] Bottom region cropped to {bottom_processed.shape[1]}x{bottom_processed.shape[0]}", flush=True)
-        bottom_result, _ = self._ocr(bottom_processed)
         bottom_candidates = self._parse_ocr_result(bottom_result, clean_for_set=False)
-        print(f"[OCR] Bottom candidates: {[c['text'] for c in bottom_candidates]}", flush=True)
+        logger.debug("Top candidates: %s", [c['text'] for c in top_candidates])
+        logger.debug("Bottom candidates: %s", [c['text'] for c in bottom_candidates])
 
-        # Parse set info from bottom candidates
         set_info = self._parse_set_info(bottom_candidates, game=game)
-        print(f"[OCR] Parsed set_info: {set_info}", flush=True)
+        logger.debug("Parsed set_info: %s", set_info)
 
-        # Select best card name candidate
         if top_candidates:
             best = self._select_best_candidate(top_candidates, "top")
             text = best["text"]
             confidence = best["confidence"]
-            print(f"[OCR] Selected best candidate: '{text}' (confidence: {confidence:.3f})", flush=True)
+            logger.debug("Selected best candidate: '%s' (confidence: %.3f)", text, confidence)
         else:
             text = ""
             confidence = 0.0
-            print("[OCR] WARNING: No top candidates found!", flush=True)
+            logger.warning("No top candidates found")
 
         # Detectar idioma: el footer "SET·LANG" es la fuente más confiable para MTG.
-        # El heurístico Unicode se usa solo como fallback cuando el footer no tiene idioma.
         footer_language = set_info.get("footer_language") if set_info else None
         if footer_language:
             detected_language = footer_language
-            print(f"[OCR] Detected language from footer: '{detected_language}'", flush=True)
+            logger.debug("Detected language from footer: '%s'", detected_language)
         else:
             detected_language = self._detect_language(text) if text else "en"
-            print(f"[OCR] Detected language (heuristic): '{detected_language}' from text: '{text}'", flush=True)
+            logger.debug("Detected language (heuristic): '%s' from text: '%s'", detected_language, text)
 
         return {
             "text": text,
@@ -275,53 +486,12 @@ class OCRProcessor:
         }
 
     def _preprocess(self, image: np.ndarray, region: str) -> np.ndarray:
-        """Preprocess image for OCR.
+        """Preprocess image for OCR (single-region path).
 
-        Args:
-            image: OpenCV image (BGR)
-            region: Region to focus on
-
-        Returns:
-            Preprocessed image
-
+        Para el path multi-region, usar _enhance_image + _crop_region.
         """
-        height, width = image.shape[:2]
-
-        # Resize if too large
-        max_dim = max(width, height)
-        if max_dim > settings.max_image_width:
-            scale = settings.max_image_width / max_dim
-            new_width = int(width * scale)
-            new_height = int(height * scale)
-            image = cv2.resize(image, (new_width, new_height), interpolation=cv2.INTER_AREA)
-
-        # Crop region if specified
-        if region == "top":
-            # Crop top portion where card name is typically located
-            crop_height = int(image.shape[0] * settings.crop_top_ratio)
-            image = image[:crop_height, :]
-            print(f"[OCR] Top crop: 0 to {crop_height}px (ratio={settings.crop_top_ratio})", flush=True)
-        elif region == "bottom":
-            # Crop bottom portion where set info is located
-            # Use a larger area (65% to 100%) to capture more of the bottom
-            crop_start = int(image.shape[0] * 0.65)
-            image = image[crop_start:, :]
-            print(f"[OCR] Bottom crop: {crop_start} to {image.shape[0]+crop_start}px (65%-100%)", flush=True)
-
-        # Convert to grayscale
-        if len(image.shape) == 3:
-            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        else:
-            gray = image
-
-        # Apply CLAHE (Contrast Limited Adaptive Histogram Equalization)
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        enhanced = clahe.apply(gray)
-
-        # Convert back to BGR for RapidOCR (it expects 3 channels)
-        processed = cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)
-
-        return processed
+        enhanced = self._enhance_image(image)
+        return self._crop_region(enhanced, region)
 
     def _parse_ocr_result(
         self,
@@ -369,40 +539,14 @@ class OCRProcessor:
         return candidates
 
     def _clean_text(self, text: str) -> str:
-        """Clean extracted text for card names.
-
-        Args:
-            text: Raw OCR text
-
-        Returns:
-            Cleaned text
-
-        """
-        # Remove extra whitespace
+        """Limpiar texto extraído para nombres de cartas."""
         text = " ".join(text.split())
-        # Strip non-printable characters
         text = "".join(c for c in text if c.isprintable())
-
-        # Fix missing spaces after punctuation (common OCR issue)
-        # "Ezuri,Stalker" -> "Ezuri, Stalker"
-        text = re.sub(r'([,;:])([A-Za-z])', r'\1 \2', text)
-
-        # Fix missing spaces before capital letters after __REDACTADO_PASSWORDS__
-        # "Stalker of Spheres" is fine, but "ofSpheres" -> "of Spheres"
-        # Must run BEFORE OCR artifact replacement so "|" doesn't trigger splits
-        text = re.sub(r'([a-z])([A-Z])', r'\1 \2', text)
-
-        # Remove common OCR artifacts for card names (after space fixes)
+        text = _RE_PUNCT_SPACE.sub(r'\1 \2', text)
+        text = _RE_CAMEL_SPLIT.sub(r'\1 \2', text)
         text = text.replace("|", "I").replace("0", "O").replace("1", "l")
-
-        # Fix OCR confusion: 6 → ó in Spanish text context
-        # RapidOCR often misreads ó as 6 when followed by a letter
-        # "infecci6n" → "infección", "acci6n" → "acción"
-        text = re.sub(r'([aeiouAEIOU])6([a-zA-Z])', r'\1ó\2', text)
-
-        # Fix creature stats: l/l → 1/1 (OCR confuses __REDACTADO_PASSWORDS__ L with 1)
+        text = _RE_SPANISH_O.sub(r'\1ó\2', text)
         text = re.sub(r'\bl/l\b', '1/1', text)
-
         return text.strip()
 
     def _clean_text_for_set(self, text: str) -> str:
@@ -438,34 +582,20 @@ class OCRProcessor:
     })
 
     def _extract_set_codes_from_concatenated(self, text: str) -> list[str]:
-        """Extract potential set codes from concatenated OCR text.
+        """Extraer set codes potenciales de texto OCR concatenado.
 
-        OCR often concatenates tokens: "SS2ENDAARKEN" contains "SS2".
-        This finds alphanumeric sequences of 2-5 chars that look like set codes
-        at the start of longer tokens.
-
-        Returns list of potential set code candidates found.
+        OCR frecuentemente concatena tokens: "SS2ENDAARKEN" contiene "SS2".
         """
         candidates = []
-        # Find long tokens (>5 chars) that might contain a set code at the start
         for token in text.split():
             if len(token) <= 5:
                 continue
-            # Try to extract set code patterns from the start:
-            # Letter(s) + digit(s): SS2, M21, MOM3 → take letters+digits block
-            # Digit(s) + letter(s): 2XM, 10E
-            match = re.match(r'^([A-Z]{1,4}\d{1,2})(?=[A-Z])', token)
-            if match and self._is_valid_set_candidate(match.group(1)):
-                candidates.append(match.group(1))
-            else:
-                match = re.match(r'^(\d{1,2}[A-Z]{1,3})(?=[A-Z\d])', token)
+            # Intentar extraer patrones de set code del inicio del token
+            for pattern in (_RE_CONCAT_LETTER_DIGIT, _RE_CONCAT_DIGIT_LETTER, _RE_CONCAT_PURE_LETTER):
+                match = pattern.match(token)
                 if match and self._is_valid_set_candidate(match.group(1)):
                     candidates.append(match.group(1))
-                else:
-                    # Pure letter code at start: "ONEENDAARKEN" → "ONE"
-                    match = re.match(r'^([A-Z]{2,4})(?=\d|[A-Z]{2})', token)
-                    if match and self._is_valid_set_candidate(match.group(1)):
-                        candidates.append(match.group(1))
+                    break
         return candidates
 
     def _is_valid_set_candidate(self, code: str) -> bool:
@@ -479,305 +609,279 @@ class OCRProcessor:
             return False
         return True
 
+    def _build_footer_text(self, candidates: list[dict[str, Any]]) -> str | None:
+        """Extraer texto del área de footer usando posición Y de los candidatos.
+
+        El footer de una carta MTG está siempre en la parte inferior del bottom
+        region. Usa las bboxes para filtrar solo los candidatos cerca del borde
+        inferior, evitando que tokens del oracle text contaminen la búsqueda de
+        set codes.
+
+        Retorna None si los candidatos no tienen bbox (sin posición → no se puede
+        filtrar, el caller usará all_text como fallback).
+        """
+        candidates_with_bbox = [
+            c for c in candidates
+            if c.get("bbox") and len(c["bbox"]) >= 4
+        ]
+        if not candidates_with_bbox:
+            return None
+
+        def _avg_y(c: dict) -> float:
+            return sum(pt[1] for pt in c["bbox"]) / len(c["bbox"])
+
+        max_y = max(_avg_y(c) for c in candidates_with_bbox)
+        # Footer: candidatos dentro del 20% inferior del rango Y (mínimo 50px).
+        # Esto excluye oracle text que siempre está más arriba en el bottom region.
+        footer_threshold = max(50.0, max_y * 0.20)
+        footer_candidates = [c for c in candidates_with_bbox if _avg_y(c) >= max_y - footer_threshold]
+
+        if not footer_candidates:
+            return None
+        return " ".join(c["text"] for c in footer_candidates)
+
     def _parse_set_info(
         self,
         candidates: list[dict[str, Any]],
         game: str | None = None,
     ) -> dict[str, Any]:
-        """Parse set information from OCR candidates.
+        """Parsear información de set desde candidatos OCR.
 
-        Looks for patterns like:
-        - "ONE 123" or "ONE-123" or "SS2 4" (set code + collector number)
-        - "LAI-001" or "LAI 001" (Lairen: set code + number)
-        - "123/200" (collector number with total)
-        - Standalone numbers (collector number only)
-
-        Set codes can be alphanumeric (SS2, M21, 2XM, 10E, ONE, MOM).
-        For game="lairen", also detects Spanish set names ("Pacto S", "Trono", "Fund.", "Herman.").
-
-        Args:
-            candidates: OCR candidates from bottom region
-            game: Game identifier for game-specific patterns
-
-        Returns:
-            Dict with set_code, collector_number, set_code_candidates, and raw_text
-
+        Delega a métodos específicos por juego para reducir complejidad.
         """
         if not candidates:
-            print("[OCR] No candidates for set_info parsing", flush=True)
+            logger.debug("No candidates for set_info parsing")
             return {"set_code": None, "collector_number": None, "set_code_candidates": [], "raw_text": ""}
 
-        # Combine all text for analysis
         all_text = " ".join(c["text"] for c in candidates)
-        print(f"[OCR] Parsing set_info from raw text: '{all_text}'", flush=True)
+        logger.debug("Parsing set_info from raw text: '%s'", all_text)
 
-        set_code = None
-        collector_number = None
-        set_code_candidates: list[str] = []
-
-        # Normalize: replace middle dots __REDACTADO_PASSWORDS__
-        normalized_text = all_text.replace('·', ' ')
-        print(f"[OCR] Normalized text: '{normalized_text}'", flush=True)
-
-        # AUTO-DETECT Lairen TCG if game not specified
-        # This allows Flutter app to skip sending game parameter
+        # Auto-detectar Lairen TCG si no se especificó juego
         if game is None:
             text_lower = all_text.lower()
-            lairen_keywords = [
-                "lairen", "trono", "pacto secreto", "pacto", "fundamentos",
-                "fund.", "hermandad", "herman.", "ancestros", "cataclismo",
-                "imperio", "profundidades"
-            ]
-            if any(kw in text_lower for kw in lairen_keywords):
+            if any(kw in text_lower for kw in _LAIREN_KEYWORDS):
                 game = "lairen"
-                print(f"[OCR] Auto-detected Lairen TCG from text content", flush=True)
+                logger.debug("Auto-detected Lairen TCG from text content")
 
-        # LAIREN-SPECIFIC PATTERNS (run before MTG patterns)
         if game == "lairen":
-            print(f"[OCR] Using Lairen TCG set detection mode", flush=True)
+            return self._parse_set_info_lairen(all_text)
 
-            # Known Lairen set codes in the database (Spanish names)
-            lairen_set_codes = [
-                "ancestros", "cataclismo", "fundamentos", "hermandad",
-                "hermandad en berin", "imperio", "pacto secreto",
-                "profundidades", "trono compartido"
-            ]
+        footer_text = self._build_footer_text(candidates)
+        return self._parse_set_info_mtg(all_text, footer_text=footer_text)
 
-            # Map text patterns found on Lairen cards to their set codes
-            lairen_set_patterns = [
-                (r'\b(Pacto)\s+([A-Za-z])\b', lambda m: f"Pacto {m.group(2).upper()}"),
-                (r'\b(Trono)\b', lambda _: "Trono"),
-                (r'\b(Fund)\.', lambda _: "Fund."),
-                (r'\b(Herman)\.', lambda _: "Herman."),
-                (r'\b(Herma[dn])\.?', lambda _: "Herman."),
-            ]
-            for pattern, name_fn in lairen_set_patterns:
-                match = re.search(pattern, all_text, re.IGNORECASE)
-                if match:
-                    set_name = name_fn(match)
-                    if set_name not in set_code_candidates:
-                        set_code_candidates.append(set_name)
-                    if not set_code:
-                        set_code = set_name
-                        print(f"[OCR] Found Lairen set: '{set_code}'", flush=True)
+    def _parse_set_info_lairen(self, all_text: str) -> dict[str, Any]:
+        """Parsear set info para Lairen TCG."""
+        logger.debug("Using Lairen TCG set detection mode")
+        set_code: str | None = None
+        collector_number: str | None = None
+        set_code_candidates: list[str] = []
 
-            # Collector number for Lairen uses X/Y format
-            # Extract and normalize BOTH numbers (e.g., "l5/l2l" → "15/21")
-            slash_pattern = r'\b([0-9OlI]{1,3})\s*/\s*([0-9OlI]{1,4})\b'
-            match = re.search(slash_pattern, normalized_text)
+        # Detectar set via patrones de texto
+        for pattern, name_fn in _LAIREN_SET_PATTERNS:
+            match = pattern.search(all_text)
             if match:
-                num1 = self._normalize_collector_number(match.group(1))
-                num2 = self._normalize_collector_number(match.group(2))
-                collector_number = num1
-                print(f"[OCR] Found Lairen collector_number: {collector_number} (total: {num2})", flush=True)
-
-            # FUZZY MATCH for Lairen set codes if no set detected yet
-            if not set_code:
-                text_lower = all_text.lower()
-                # First: try substring match (exact)
-                for lairen_set in lairen_set_codes:
-                    if lairen_set in text_lower:
-                        set_code = lairen_set
-                        print(f"[OCR] Lairen set found via substring: '{set_code}'", flush=True)
-                        break
-
-                # Second: fuzzy match if no exact substring
+                set_name = name_fn(match)
+                if set_name not in set_code_candidates:
+                    set_code_candidates.append(set_name)
                 if not set_code:
-                    # Get individual words and multi-word phrases from the OCR text
-                    text_words = text_lower.split()
-                    # Also try consecutive word pairs for multi-word set names
-                    for i in range(len(text_words) - 1):
-                        text_words.append(f"{text_words[i]} {text_words[i+1]}")
-                    # And triples for "hermandad en berin"
-                    for i in range(len(text_words) - 2):
-                        text_words.append(f"{text_words[i]} {text_words[i+1]} {text_words[i+2]}")
+                    set_code = set_name
+                    logger.debug("Found Lairen set: '%s'", set_code)
 
-                    best_match = None
-                    best_ratio = 0.0
-                    for word in text_words:
-                        if len(word) < 4:  # Skip very __REDACTADO_INTERNAL_API_SECRET__ words
-                            continue
-                        matches = difflib.get_close_matches(word, lairen_set_codes, n=1, cutoff=0.6)
-                        if matches:
-                            # Calculate actual ratio for the match
-                            ratio = difflib.SequenceMatcher(None, word, matches[0]).ratio()
-                            if ratio > best_ratio:
-                                best_ratio = ratio
-                                best_match = matches[0]
+        # Collector number formato X/Y
+        normalized_text = all_text.replace('·', ' ')
+        match = _RE_LAIREN_SLASH.search(normalized_text)
+        if match:
+            collector_number = self._normalize_collector_number(match.group(1))
+            logger.debug("Found Lairen collector_number: %s", collector_number)
 
-                    if best_match:
-                        set_code = best_match
-                        print(f"[OCR] Lairen set found via fuzzy match: '{set_code}' (ratio: {best_ratio:.2f})", flush=True)
+        # Buscar set por substring exacto si no se encontró
+        if not set_code:
+            text_lower = all_text.lower()
+            for lairen_set in _LAIREN_SET_CODES:
+                if lairen_set in text_lower:
+                    set_code = lairen_set
+                    logger.debug("Lairen set found via substring: '%s'", set_code)
+                    break
 
-            if set_code and set_code not in set_code_candidates:
-                set_code_candidates.append(set_code)
+        # Fuzzy match como último recurso
+        if not set_code:
+            set_code = self._fuzzy_match_lairen_set(all_text.lower())
 
-            result = {
-                "set_code": set_code,
-                "collector_number": collector_number,
-                "set_code_candidates": set_code_candidates,
-                "raw_text": all_text,
-            }
-            print(f"[OCR] Final Lairen set_info result: {result}", flush=True)
-            return result
+        if set_code and set_code not in set_code_candidates:
+            set_code_candidates.append(set_code)
 
-        # Extract set codes from concatenated tokens (e.g., "SS2ENDAARKEN" → ["SS2"])
+        result = {
+            "set_code": set_code,
+            "collector_number": collector_number,
+            "set_code_candidates": set_code_candidates,
+            "raw_text": all_text,
+        }
+        logger.debug("Final Lairen set_info result: %s", result)
+        return result
+
+    def _fuzzy_match_lairen_set(self, text_lower: str) -> str | None:
+        """Fuzzy match contra set codes de Lairen. Retorna el mejor match o None."""
+        text_words = text_lower.split()
+        # Generar n-gramas en lista separada para no mutar durante iteración
+        bigrams = [f"{text_words[i]} {text_words[i+1]}" for i in range(len(text_words) - 1)]
+        trigrams = [f"{text_words[i]} {text_words[i+1]} {text_words[i+2]}" for i in range(len(text_words) - 2)]
+        all_phrases = text_words + bigrams + trigrams
+
+        best_match = None
+        best_ratio = 0.0
+        for word in all_phrases:
+            if len(word) < 4:
+                continue
+            matches = difflib.get_close_matches(word, _LAIREN_SET_CODES, n=1, cutoff=0.6)
+            if matches:
+                ratio = difflib.SequenceMatcher(None, word, matches[0]).ratio()
+                if ratio > best_ratio:
+                    best_ratio = ratio
+                    best_match = matches[0]
+
+        if best_match:
+            logger.debug("Lairen set found via fuzzy match: '%s' (ratio: %.2f)", best_match, best_ratio)
+        return best_match
+
+    def _parse_set_info_mtg(
+        self,
+        all_text: str,
+        footer_text: str | None = None,
+    ) -> dict[str, Any]:
+        """Parsear set info para MTG. Usa regex compiladas con early exit.
+
+        Args:
+            all_text: Texto completo del bottom region (todos los candidatos).
+            footer_text: Texto del área de footer (candidatos con Y mayor).
+                         Si se provee, Pattern 1 lo prioriza y Pattern 6 se
+                         restringe a él para evitar falsos positivos del oracle text.
+                         Si es None, ambos patrones usan all_text (comportamiento legacy).
+        """
+        set_code: str | None = None
+        collector_number: str | None = None
+        set_code_candidates: list[str] = []
+        footer_language: str | None = None
+
+        normalized_text = all_text.replace('·', ' ')
+        logger.debug("Normalized text: '%s'", normalized_text)
+
         concat_candidates = self._extract_set_codes_from_concatenated(normalized_text)
         if concat_candidates:
-            print(f"[OCR] Found candidates in concatenated text: {concat_candidates}", flush=True)
+            logger.debug("Found candidates in concatenated text: %s", concat_candidates)
 
         # Pattern 1: Set code + number - "ONE 317", "SS2 4", "M21 123"
-        # Set codes can be alphanumeric (2-5 chars with at least one letter).
-        # Stop at the FIRST valid match: subsequent matches come from copyright/artist
-        # text and are noise (e.g. "WPN 2023", "FNM 2022" near ©-year text).
-        mtg_dot_pattern = r'\b([A-Z0-9]{2,5})[\s·\-–—]+([0-9O][0-9O]{0,3})\b'
-        for match in re.finditer(mtg_dot_pattern, normalized_text):
-            potential_code = match.group(1)
-            potential_num = match.group(2)
-            if self._is_valid_set_candidate(potential_code):
-                normalized_num = self._normalize_collector_number(potential_num)
-                print(f"[OCR] Found set+num pattern: {potential_code} {normalized_num}", flush=True)
-                if potential_code not in set_code_candidates:
-                    set_code_candidates.append(potential_code)
-                if not set_code:
-                    set_code = potential_code
-                    collector_number = normalized_num
-                break  # First valid match is the most reliable; avoid noise from copyright text
+        # Busca primero en el footer (Y mayor) para evitar falsos positivos
+        # del oracle text (ej: "elige UNO: ... 317" → UNO no debe ganar a ONE).
+        search_texts_p1 = []
+        if footer_text:
+            search_texts_p1.append(footer_text.replace('·', ' '))
+        search_texts_p1.append(normalized_text)
 
-        # Pattern 2: Code with dash - "LAI-001", "SS2-4"
+        for search_text in search_texts_p1:
+            for match in _RE_SET_NUM.finditer(search_text):
+                potential_code = match.group(1)
+                potential_num = match.group(2)
+                if self._is_valid_set_candidate(potential_code):
+                    normalized_num = self._normalize_collector_number(potential_num)
+                    logger.debug("Found set+num pattern: %s %s", potential_code, normalized_num)
+                    if potential_code not in set_code_candidates:
+                        set_code_candidates.append(potential_code)
+                    if not set_code:
+                        set_code = potential_code
+                        collector_number = normalized_num
+                    break
+            if set_code:
+                break
+
+        # Pattern 2: Code con dash - "LAI-001", "SS2-4"
         if not set_code:
-            dash_pattern = r'\b([A-Z0-9]{2,5})[\-–—]([0-9O][0-9O]{0,3})\b'
-            match = re.search(dash_pattern, normalized_text)
+            match = _RE_DASH.search(normalized_text)
             if match:
                 potential_code = match.group(1)
                 potential_num = match.group(2)
                 if self._is_valid_set_candidate(potential_code):
                     normalized_num = self._normalize_collector_number(potential_num)
-                    print(f"[OCR] Found dash pattern: {potential_code}-{normalized_num}", flush=True)
+                    logger.debug("Found dash pattern: %s-%s", potential_code, normalized_num)
                     set_code = potential_code
                     collector_number = normalized_num
                     if potential_code not in set_code_candidates:
                         set_code_candidates.append(potential_code)
 
-        # Pattern 3: "SET·LANG" pattern (language indicator)
-        # e.g., "ONE·EN", "SS2·ES", "RVR·FR" -> extract set code and language.
-        # NOTE: no final \b — handles "RVR·ENDANSCOTT" (artist name directly concatenated
-        # with language code by OCR, e.g. "RVR·EN" + "DANSCOTT" → "RVR·ENDANSCOTT").
-        # The middle dot (·) is specific to MTG card footers and never appears in card text.
-        # Mapping de códigos MTG → ISO 639-1 usados en la plataforma:
-        _MTG_FOOTER_LANG_MAP = {
-            "EN": "en", "ES": "es", "FR": "fr", "DE": "de",
-            "IT": "it", "PT": "pt", "JA": "ja", "JP": "ja",
-            "KO": "ko", "KR": "ko", "RU": "ru",
-            "CS": "zhs", "CT": "zht",
-        }
-        footer_language: str | None = None
-        # Buscar siempre el patrón ·LANG para detectar idioma, independientemente de
-        # si ya se encontró el set_code por otro patrón.
-        # Solo 2 chars: todos los códigos de idioma MTG son 2 letras (EN, ES, FR, DE...).
-        # Con {2} exacto, "RVR·ENDANSCOTT" captura "EN" correctamente (no "END").
-        mtg_lang_pattern = r'\b([A-Z0-9]{2,5})·([A-Z]{2})'
-        lang_match = re.search(mtg_lang_pattern, all_text)
+        # Pattern 3: "SET·LANG" footer - detecta idioma y opcionalmente set code
+        lang_match = _RE_LANG_FOOTER.search(all_text)
         if lang_match:
             full_lang_code = lang_match.group(2)
             if full_lang_code in _MTG_FOOTER_LANG_MAP:
                 footer_language = _MTG_FOOTER_LANG_MAP[full_lang_code]
-                print(f"[OCR] Detected footer language: '·{full_lang_code}' → '{footer_language}'", flush=True)
-                # Si además el set_code aún no fue encontrado, aprovecharlo
+                logger.debug("Detected footer language: '·%s' → '%s'", full_lang_code, footer_language)
                 if not set_code:
                     potential_code = lang_match.group(1)
                     if self._is_valid_set_candidate(potential_code):
                         set_code = potential_code
                         if potential_code not in set_code_candidates:
                             set_code_candidates.append(potential_code)
-                        print(f"[OCR] Found '·{full_lang_code}' set_code: {potential_code}", flush=True)
+                        logger.debug("Found '·%s' set_code: %s", full_lang_code, potential_code)
 
-        # Pattern 4: Number with slash "317/200" - collector number
+        # Pattern 4: Number con slash "317/200"
         if not collector_number:
-            slash_pattern = r'\b([0-9O][0-9O]{1,3})\s*/\s*[0-9O]{1,4}\b'
-            match = re.search(slash_pattern, normalized_text)
+            match = _RE_SLASH_NUM.search(normalized_text)
             if match:
-                potential_num = match.group(1)
-                collector_number = self._normalize_collector_number(potential_num)
-                print(f"[OCR] Found slash pattern: collector_number={collector_number}", flush=True)
+                collector_number = self._normalize_collector_number(match.group(1))
+                logger.debug("Found slash pattern: collector_number=%s", collector_number)
+
+        # Early exit: si ya tenemos set_code Y collector_number, saltar patterns 5-6
+        if set_code and collector_number:
+            # Solo agregar concat_candidates con dígitos
+            for code in concat_candidates:
+                if self._is_valid_set_candidate(code) and code not in set_code_candidates and any(c.isdigit() for c in code):
+                    set_code_candidates.append(code)
+
+            result = {
+                "set_code": set_code,
+                "collector_number": collector_number,
+                "set_code_candidates": set_code_candidates,
+                "raw_text": all_text,
+                "footer_language": footer_language,
+            }
+            logger.debug("Final set_info result (early exit): %s", result)
+            return result
 
         # Pattern 5: Standalone number (collector number)
-        # Pre-clean tokens: strip non-OCR-digit chars from edges of mostly-digit tokens
-        # e.g., "ROl56" → "Ol56" (R is not an OCR digit), then normalize → "156"
-        # Requirements: token >= 4 chars, >= 3 OCR-digit chars (avoids "all" → "ll" → "11")
-        #
-        # Two separate sets with different roles:
-        #   ocr_digit_chars  — broad set for counting (includes o, s, z which OCR mistakes
-        #                       for 0, 5, 2 respectively); determines if a token is "mostly digits"
-        #   strip_boundary_chars — strict set for edge stripping; only unambiguous digit
-        #                          substitutes (O, l, I, |) so that common letters like 'o' in
-        #                          "Coast" do not stop the strip too early (e.g. "Coast3O4"
-        #                          must strip to "3O4", not "oast3O4")
-        ocr_digit_chars = set('0123456789OoIl|ZzSs')
-        strip_boundary_chars = set('0123456789OlI|')
-        cleaned_tokens = []
-        for token in normalized_text.split():
-            if len(token) < 4:
-                continue
-            ocr_count = sum(1 for c in token if c in ocr_digit_chars)
-            if ocr_count >= 3 and ocr_count >= len(token) * 0.5:
-                # Strip leading/trailing chars that aren't strict OCR-digits
-                start = 0
-                while start < len(token) and token[start] not in strip_boundary_chars:
-                    start += 1
-                end = len(token)
-                while end > start and token[end - 1] not in strip_boundary_chars:
-                    end -= 1
-                stripped = token[start:end]
-                if stripped and len(stripped) >= 3 and stripped != token:
-                    print(f"[OCR] Pre-cleaned token '{token}' -> '{stripped}'", flush=True)
-                    cleaned_tokens.append(stripped)
+        cleaned_tokens = self._pre_clean_digit_tokens(normalized_text)
         search_text = normalized_text + ' ' + ' '.join(cleaned_tokens) if cleaned_tokens else normalized_text
         if not collector_number:
-            potential_nums = re.findall(r'\b([0-9OlI][0-9OlI]{1,3})\b', search_text)
-            print(f"[OCR] Found potential collector numbers: {potential_nums}", flush=True)
+            potential_nums = _RE_STANDALONE_NUM.findall(search_text)
+            logger.debug("Found potential collector numbers: %s", potential_nums)
             for num in potential_nums:
                 normalized_num = self._normalize_collector_number(num)
                 try:
                     num_int = int(normalized_num)
                     if 1 <= num_int <= 999 and not (1900 <= num_int <= 2100):
                         collector_number = str(num_int)
-                        print(f"[OCR] Found collector_number from '{num}' -> '{collector_number}'", flush=True)
+                        logger.debug("Found collector_number from '%s' -> '%s'", num, collector_number)
                         break
                 except ValueError:
                     continue
 
-        # Pattern 6: Standalone set code candidates (alphanumeric 2-5 chars)
-        # Only do the broad scan when set_code is still unknown.
-        # MTG card bottoms contain many 2-5 char tokens (copyright, artist initials,
-        # watermarks) that happen to match real catalog set codes — adding them as
-        # candidates when we already have a confident match just creates false options.
+        # Pattern 6: Standalone set code candidates (solo si set_code no encontrado).
+        # Se restringe al footer_text cuando está disponible para evitar que tokens
+        # del oracle text (ej: "UNO", "TU", "SU" en español) se conviertan en candidatos.
         if not set_code:
-            alphanumeric_codes = re.findall(r'\b([A-Z][A-Z0-9]{1,4})\b', normalized_text)
-            # Also find codes starting with digit like "2XM", "10E"
-            alphanumeric_codes += re.findall(r'\b([0-9][A-Z][A-Z0-9]{0,3})\b', normalized_text)
-            # Add candidates extracted from concatenated tokens
+            scan_text = footer_text.replace('·', ' ') if footer_text else normalized_text
+            alphanumeric_codes = _RE_ALPHA_CODE.findall(scan_text)
+            alphanumeric_codes += _RE_DIGIT_CODE.findall(scan_text)
             alphanumeric_codes += concat_candidates
             for code in alphanumeric_codes:
                 if self._is_valid_set_candidate(code) and code not in set_code_candidates:
                     set_code_candidates.append(code)
         else:
-            # set_code already found — only consider concatenated-token extractions
-            # that contain at least one digit (e.g. "SS2ENDAARKEN" → "SS2").
-            # Pure-letter codes extracted from artist names ("CHRI" from "CHRISRAHN",
-            # "ENWA" from "ENWAYNEREYNOLDS", "ENDA" from "ENDANSCOTT") are noise.
             for code in concat_candidates:
-                if (
-                    self._is_valid_set_candidate(code)
-                    and code not in set_code_candidates
-                    and any(c.isdigit() for c in code)
-                ):
+                if self._is_valid_set_candidate(code) and code not in set_code_candidates and any(c.isdigit() for c in code):
                     set_code_candidates.append(code)
 
-        # If we still have no set_code but have candidates, use the first one
         if not set_code and set_code_candidates:
             set_code = set_code_candidates[0]
-            print(f"[OCR] Using first candidate as set_code: {set_code}", flush=True)
+            logger.debug("Using first candidate as set_code: %s", set_code)
 
         result = {
             "set_code": set_code,
@@ -786,8 +890,31 @@ class OCRProcessor:
             "raw_text": all_text,
             "footer_language": footer_language,
         }
-        print(f"[OCR] Final set_info result: {result}", flush=True)
+        logger.debug("Final set_info result: %s", result)
         return result
+
+    def _pre_clean_digit_tokens(self, normalized_text: str) -> list[str]:
+        """Pre-limpiar tokens que son mayormente dígitos OCR."""
+        ocr_digit_chars = frozenset('0123456789OoIl|ZzSs')
+        strip_boundary_chars = frozenset('0123456789OlI|')
+        cleaned = []
+        for token in normalized_text.split():
+            if len(token) < 4:
+                continue
+            ocr_count = sum(1 for c in token if c in ocr_digit_chars)
+            if ocr_count < 3 or ocr_count < len(token) * 0.5:
+                continue
+            start = 0
+            while start < len(token) and token[start] not in strip_boundary_chars:
+                start += 1
+            end = len(token)
+            while end > start and token[end - 1] not in strip_boundary_chars:
+                end -= 1
+            stripped = token[start:end]
+            if stripped and len(stripped) >= 3 and stripped != token:
+                logger.debug("Pre-cleaned token '%s' -> '%s'", token, stripped)
+                cleaned.append(stripped)
+        return cleaned
 
     def _select_best_candidate(
         self,
@@ -830,8 +957,8 @@ class OCRProcessor:
 
             sorted_by_x = sorted(candidates, key=_bbox_x)
 
-            # Try consecutive windows of 2 (pairs) and 3 (triples)
-            for window in (2, 3):
+            # Try consecutive windows of 2, 3 and 4 words
+            for window in (2, 3, 4):
                 for start in range(len(sorted_by_x) - window + 1):
                     parts = sorted_by_x[start : start + window]
 
@@ -841,11 +968,14 @@ class OCRProcessor:
                     if len(y_vals) >= 2 and (max(y_vals) - min(y_vals)) > 30:
                         continue
 
-                    # Normalize each part: strip leading non-uppercase chars
-                    # (e.g. "s Diamond" → "Diamond" when mana symbol bleeds in).
+                    # Normalizar cada parte: eliminar artefacto de símbolo de maná.
+                    # "s Diamond" → "Diamond" (una letra minúscula sola antes de mayúscula).
+                    # "tallada", "en", "del" no se tocan — son palabras españolas válidas.
                     norm_texts = []
                     for p in parts:
-                        t = re.sub(r'^[^A-Z]+', '', p["text"]).strip()
+                        t = p["text"].strip()
+                        if re.match(r'^[a-z] [A-Z]', t):
+                            t = t[2:].strip()
                         if len(t) >= 2:
                             norm_texts.append(t)
                     if len(norm_texts) != window:
@@ -865,18 +995,20 @@ class OCRProcessor:
             score = c["confidence"]
             text_len = len(c["text"])
 
-            print(f"[OCR] Scoring candidate '{c['text']}' (len={text_len}, conf={c['confidence']:.3f})", flush=True)
+            logger.debug("Scoring candidate '%s' (len=%d, conf=%.3f)", c['text'], text_len, c['confidence'])
 
             # MAJOR bonus for longer text (card names vs __REDACTADO_INTERNAL_API_SECRET__ words)
             # "Capullo del arbol infestado" (27 chars) >> "Tesoro" (6 chars)
-            # This is the most important factor
-            if text_len >= 15:
-                score += 0.5  # Long name - very likely correct
+            # Tiers diferenciados para que ventana de 4 gane a ventana de 3
+            # cuando ambas superan los 15 chars.
+            if text_len >= 20:
+                score += 0.6  # Nombre muy largo (4+ palabras)
+            elif text_len >= 15:
+                score += 0.5  # Nombre largo
             elif text_len >= 10:
-                score += 0.3  # Medium length
+                score += 0.3  # Longitud media
             elif text_len >= 5:
-                score += 0.1  # Short but reasonable
-            # else: very __REDACTADO_INTERNAL_API_SECRET__ text like "Angel" (5) - no bonus
+                score += 0.1  # Corto pero razonable
 
             # Bonus for position (top of card = smaller y)
             if c.get("bbox") and len(c["bbox"]) >= 2:
@@ -888,20 +1020,26 @@ class OCRProcessor:
                 position_score = 1.0 - (avg_y / 1000)  # Assume max 1000px height
                 score += position_score * 0.2
 
-            print(f"[OCR]   -> final score: {score:.3f}", flush=True)
+            logger.debug("  -> final score: %.3f", score)
             scored.append((score, c))
 
         # Sort by score descending
         scored.sort(key=lambda x: x[0], reverse=True)
 
-        print(f"[OCR] Winner: '{scored[0][1]['text']}' with score {scored[0][0]:.3f}", flush=True)
+        logger.debug("Winner: '%s' with score %.3f", scored[0][1]['text'], scored[0][0])
         return scored[0][1]
 
-    def _detect_language(self, text: str) -> str:
-        """Detect card language from OCR text via Unicode character analysis.
+    # Palabras funcionales exclusivas del español que aparecen en nombres de cartas.
+    # Solo se usan cuando hay 2+ palabras (una sola palabra sin tilde no tiene señal suficiente).
+    _SPANISH_FUNCTION_WORDS = frozenset({'del', 'los', 'las', 'una', 'unos', 'unas'})
 
-        Uses a fast heuristic approach based on Unicode character ranges and
-        language-specific accent characters. No external dependencies required.
+    def _detect_language(self, text: str) -> str:
+        """Detect card language from OCR text via Unicode character analysis and lexical signals.
+
+        Combina dos estrategias en orden de confianza:
+        1. Caracteres Unicode fuera del ASCII (tildes, umlauts, CJK, etc.) — señal fuerte.
+        2. Palabras funcionales exclusivas del español — señal media, requiere 2+ palabras.
+           Necesaria cuando OCR no captura tildes (Tesseract con nombres simples).
 
         Args:
             text: OCR text from card name region
@@ -948,5 +1086,11 @@ class OCRProcessor:
         # Portuguese: nasal vowels ã, õ
         if chars & {'ã', 'õ', 'Ã', 'Õ'}:
             return 'pt'
+
+        # Detección léxica: palabras funcionales del español (para textos OCR sin tildes).
+        # Solo aplica cuando hay 2+ palabras — una sola palabra ASCII no tiene señal suficiente.
+        words = text.lower().split()
+        if len(words) >= 2 and (set(words) & self._SPANISH_FUNCTION_WORDS):
+            return 'es'
 
         return 'en'

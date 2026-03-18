@@ -16,7 +16,7 @@ class TestOCRProcessor:
     def test_init(self):
         """Test processor initialization."""
         processor = OCRProcessor()
-        assert processor.backend == "RapidOCR-ONNX"
+        assert processor.backend in ("Tesseract", "RapidOCR-ONNX")
         assert processor._initialized is False
 
     def test_clean_text(self):
@@ -401,6 +401,46 @@ class TestParseSetInfo:
         assert result["collector_number"] == "304"
 
 
+class TestDetectLanguageOCRDroppedAccents:
+    """Tests para _detect_language cuando Tesseract no captura tildes.
+
+    Nombres españoles sin acentos deben detectarse como 'es' mediante
+    palabras funcionales (del, los, las, una) o sufijos típicos del español.
+    """
+
+    def test_spanish_multiword_with_del(self):
+        """'del' es exclusivo del español — alcanza para detectar 'es'."""
+        processor = OCRProcessor()
+        assert processor._detect_language("Capullo del arbol infestado") == "es"
+
+    def test_spanish_multiword_with_las(self):
+        """'las' como artículo plural femenino detecta español."""
+        processor = OCRProcessor()
+        assert processor._detect_language("Merodeadores de las criptas") == "es"
+
+    def test_spanish_multiword_with_los(self):
+        """'los' como artículo plural masculino detecta español."""
+        processor = OCRProcessor()
+        assert processor._detect_language("Guardian de los arboles") == "es"
+
+    def test_spanish_multiword_with_una(self):
+        """'una' como artículo femenino detecta español."""
+        processor = OCRProcessor()
+        assert processor._detect_language("La forma de una sombra") == "es"
+
+    def test_english_words_not_spanish(self):
+        """Palabras en inglés similares no deben activar detección española."""
+        processor = OCRProcessor()
+        assert processor._detect_language("The Last Blade") == "en"
+        assert processor._detect_language("Dark Ritual") == "en"
+
+    def test_single_word_no_false_positive(self):
+        """Una sola palabra sin tilde no tiene señal suficiente para 'es'."""
+        processor = OCRProcessor()
+        # No se puede distinguir de inglés — debe quedar como 'en'
+        assert processor._detect_language("Merodeadores") == "en"
+
+
 class TestDetectLanguage:
     """Tests for _detect_language heuristic."""
 
@@ -471,6 +511,105 @@ class TestDetectLanguage:
         """Empty text returns 'en' without error."""
         processor = OCRProcessor()
         assert processor._detect_language("") == "en"
+
+
+class TestParseSetInfoSpanishFalsePositives:
+    """Tests para falsos positivos de set codes desde oracle text en español.
+
+    El bottom region incluye oracle text (parte superior) y el footer
+    con set code + número (parte inferior). Cuando los patrones 1-4 no
+    encuentran nada, el Pattern 6 no debe retornar tokens del oracle text
+    español como candidatos.
+    """
+
+    def test_uno_in_oracle_text_not_a_set_code(self):
+        """'UNO' del oracle text español no debe ser set code cuando hay footer válido.
+
+        Candidatos con bbox: oracle text arriba (Y~50), footer abajo (Y~370).
+        """
+        processor = OCRProcessor()
+        # Oracle text (Y bajo = parte superior del bottom region)
+        # Footer (Y alto = parte inferior del bottom region)
+        candidates = [
+            {"text": "elige",     "confidence": 0.85, "bbox": [[10,  50], [55,  50], [55,  68], [10,  68]]},
+            {"text": "UNO",       "confidence": 0.82, "bbox": [[60,  50], [95,  50], [95,  68], [60,  68]]},
+            {"text": "de",        "confidence": 0.84, "bbox": [[100, 50], [125, 50], [125, 68], [100, 68]]},
+            {"text": "siguientes","confidence": 0.81, "bbox": [[5,   80], [130, 80], [130, 98], [5,   98]]},
+            # Footer
+            {"text": "ONE",       "confidence": 0.90, "bbox": [[10, 370], [50, 370], [50, 385], [10, 385]]},
+            {"text": "317",       "confidence": 0.92, "bbox": [[55, 370], [90, 370], [90, 385], [55, 385]]},
+        ]
+        result = processor._parse_set_info(candidates)
+        assert result["set_code"] == "ONE"
+        assert result["collector_number"] == "317"
+
+    def test_spanish_tokens_not_in_candidates_when_footer_found(self):
+        """Cuando el footer tiene set code real, tokens españoles no deben aparecer en candidates."""
+        processor = OCRProcessor()
+        candidates = [
+            {"text": "elige",  "confidence": 0.85, "bbox": [[10,  50], [55,  50], [55,  68], [10,  68]]},
+            {"text": "UNO",    "confidence": 0.82, "bbox": [[60,  50], [95,  50], [95,  68], [60,  68]]},
+            {"text": "TU",     "confidence": 0.80, "bbox": [[5,   80], [30,  80], [30,  98], [5,   98]]},
+            # Footer
+            {"text": "MH2",    "confidence": 0.91, "bbox": [[10, 360], [55, 360], [55, 375], [10, 375]]},
+            {"text": "123",    "confidence": 0.93, "bbox": [[60, 360], [100,360], [100,375], [60, 375]]},
+        ]
+        result = processor._parse_set_info(candidates)
+        assert result["set_code"] == "MH2"
+        assert "UNO" not in result["set_code_candidates"]
+        assert "TU" not in result["set_code_candidates"]
+
+    def test_footer_only_candidates_when_no_pattern1_match(self):
+        """Cuando Pattern 1-4 fallan, Pattern 6 solo busca en candidatos del footer.
+
+        Si el footer no tiene set code reconocible pero el oracle text tiene
+        tokens como 'UNO', 'TU', 'SU', no deben aparecer como candidatos.
+        """
+        processor = OCRProcessor()
+        # Sin footer legible, solo oracle text español
+        candidates = [
+            {"text": "elige",  "confidence": 0.85, "bbox": [[10,  50], [55,  50], [55,  68], [10,  68]]},
+            {"text": "UNO",    "confidence": 0.82, "bbox": [[60,  50], [95,  50], [95,  68], [60,  68]]},
+            {"text": "SU",     "confidence": 0.80, "bbox": [[5,   80], [30,  80], [30,  98], [5,   98]]},
+            {"text": "TU",     "confidence": 0.79, "bbox": [[35,  80], [60,  80], [60,  98], [35,  98]]},
+            # Footer ilegible — sin número útil
+            {"text": "~@#",    "confidence": 0.50, "bbox": [[10, 370], [50, 370], [50, 385], [10, 385]]},
+        ]
+        result = processor._parse_set_info(candidates)
+        # Sin footer legible: set_code puede ser None, pero no tokens de oracle text
+        assert "UNO" not in result["set_code_candidates"]
+        assert "SU" not in result["set_code_candidates"]
+        assert "TU" not in result["set_code_candidates"]
+
+
+class TestSelectBestCandidateFourWords:
+    """Tests para combinación de nombres de 4 palabras en _select_best_candidate."""
+
+    def test_four_word_spanish_name_same_row(self):
+        """Nombre español de 4 palabras en la misma fila debe combinarse."""
+        processor = OCRProcessor()
+        candidates = [
+            {"text": "Pagina",  "confidence": 0.88, "bbox": [[10,  20], [80,  20], [80,  40], [10,  40]]},
+            {"text": "tallada", "confidence": 0.85, "bbox": [[85,  21], [165, 21], [165, 41], [85,  41]]},
+            {"text": "en",      "confidence": 0.90, "bbox": [[170, 20], [200, 20], [200, 40], [170, 40]]},
+            {"text": "eterium", "confidence": 0.86, "bbox": [[205, 22], [290, 22], [290, 42], [205, 42]]},
+        ]
+        best = processor._select_best_candidate(candidates, "top")
+        assert best["text"] == "Pagina tallada en eterium"
+
+    def test_four_word_name_different_rows_not_combined(self):
+        """Palabras en filas distintas (>30px) no deben combinarse en ventana de 4."""
+        processor = OCRProcessor()
+        # Primeras 2 palabras en fila 1 (Y~20), últimas 2 en fila 2 (Y~80)
+        candidates = [
+            {"text": "Pagina",  "confidence": 0.88, "bbox": [[10, 20], [80,  20], [80,  40], [10,  40]]},
+            {"text": "tallada", "confidence": 0.85, "bbox": [[85, 21], [165, 21], [165, 41], [85,  41]]},
+            {"text": "en",      "confidence": 0.90, "bbox": [[10, 80], [40,  80], [40, 100], [10, 100]]},
+            {"text": "eterium", "confidence": 0.86, "bbox": [[45, 81], [130, 81], [130,101], [45, 101]]},
+        ]
+        best = processor._select_best_candidate(candidates, "top")
+        # Debe elegir la combinación de 2 dentro de cada fila, no las 4 juntas
+        assert best["text"] != "Pagina tallada en eterium"
 
 
 class TestDetectCardRegion:
