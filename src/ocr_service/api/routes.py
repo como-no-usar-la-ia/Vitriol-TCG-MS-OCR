@@ -140,6 +140,8 @@ async def extract_text(request: OCRRequest) -> OCRResponse:
             set_code=result["set_info"].get("set_code"),
             collector_number=result["set_info"].get("collector_number"),
             raw_text=result["set_info"].get("raw_text", ""),
+            set_code_candidates=result["set_info"].get("set_code_candidates", []),
+            footer_language=result["set_info"].get("footer_language"),
         )
 
     return OCRResponse(
@@ -150,6 +152,7 @@ async def extract_text(request: OCRRequest) -> OCRResponse:
         region_used=request.region,
         image_dimensions=result.get("dimensions"),
         set_info=set_info,
+        detected_language=result.get("detected_language"),
     )
 
 

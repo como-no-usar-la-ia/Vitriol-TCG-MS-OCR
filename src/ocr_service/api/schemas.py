@@ -40,6 +40,14 @@ class SetInfo(BaseModel):
     set_code: str | None = Field(None, description="Set code (e.g., 'ONE', 'BRO', 'LAI-001')")
     collector_number: str | None = Field(None, description="Collector number (e.g., '123', '001/200')")
     raw_text: str = Field(default="", description="Raw text extracted from bottom region")
+    set_code_candidates: list[str] = Field(
+        default_factory=list,
+        description="All set code candidates from OCR (including OCR-error corrections)",
+    )
+    footer_language: str | None = Field(
+        None,
+        description="Language detected from SET·LANG footer (ISO 639-1, e.g. 'en', 'es')",
+    )
 
 
 class OCRResponse(BaseModel):
