@@ -225,37 +225,32 @@ class OCRProcessor:
         return candidates
 
     def _run_ocr(self, image: np.ndarray, region: str = "top") -> tuple[list | None, Any]:
-        """Ejecutar OCR con el motor disponible. Retorna formato RapidOCR-compatible."""
+        """Ejecutar OCR con RapidOCR (motor principal).
+
+        RapidOCR maneja cualquier fuente, idioma y alfabeto (CRNN entrenado sobre
+        texto diverso). Tesseract queda como último recurso si RapidOCR no está
+        disponible.
+        """
+        if self._rapidocr is not None:
+            return self._rapidocr(image)
+
+        # Fallback a Tesseract si RapidOCR no está disponible en el entorno
         if _TESSERACT_AVAILABLE:
             try:
                 if region == "top":
                     raw_candidates = self._ocr_tesseract(image)
                 else:
                     raw_candidates = self._ocr_tesseract_multiline(image)
-
                 if raw_candidates:
                     result = []
                     for c in raw_candidates:
                         bbox_array = np.array(c["bbox"], dtype=np.float32)
                         result.append([bbox_array, c["text"], c["confidence"]])
                     return result, None
-
-                # Tesseract no encontró nada → fallback a RapidOCR
-                if self._rapidocr is not None:
-                    logger.debug("Tesseract returned no results, trying RapidOCR fallback")
-                    return self._rapidocr(image)
-
-                return None, None
-
             except Exception:
-                # Error de Tesseract (imagen corrupta, timeout, etc.) → fallback
-                if self._rapidocr is not None:
-                    logger.warning("Tesseract failed, falling back to RapidOCR", exc_info=True)
-                    return self._rapidocr(image)
-                raise
+                logger.warning("Tesseract fallback failed", exc_info=True)
 
-        # Solo RapidOCR disponible
-        return self._rapidocr(image)
+        return None, None
 
     async def extract_text(
         self,
@@ -422,8 +417,10 @@ class OCRProcessor:
             logger.debug("Top crop: 0 to %dpx (ratio=%.2f)", crop_height, settings.crop_top_ratio)
             return image[:crop_height, :]
         if region == "bottom":
-            crop_start = int(image.shape[0] * 0.65)
-            logger.debug("Bottom crop: %d to %dpx (65%%-100%%)", crop_start, image.shape[0])
+            # Set info line: últimos 10% de la carta.
+            # El 35% previo incluía texto de reglas que contaminaba el OCR.
+            crop_start = int(image.shape[0] * 0.90)
+            logger.debug("Bottom crop: %d to %dpx (90%%-100%%)", crop_start, image.shape[0])
             return image[crop_start:, :]
         return image
 
@@ -443,21 +440,52 @@ class OCRProcessor:
 
         # CLAHE una sola vez sobre la imagen completa, luego cropear
         enhanced = self._enhance_image(image)
+        h = enhanced.shape[0]
 
-        top_region = self._crop_region(enhanced, "top")
-        bottom_region = self._crop_region(enhanced, "bottom")
-        logger.debug("Top region: %dx%d, Bottom region: %dx%d",
-                      top_region.shape[1], top_region.shape[0],
-                      bottom_region.shape[1], bottom_region.shape[0])
+        # Top: crops adaptivos (6% y 13%) para manejar variaciones de posición
+        # de la barra de nombre en el frame de la cámara.
+        top_small = enhanced[:int(h * 0.06), :]   # nombre pegado al borde superior
+        top_large = enhanced[:int(h * 0.13), :]   # nombre con más margen superior
 
-        # OCR en paralelo para top y bottom
+        # Bottom: últimos 10% + upscale 2x (el set info es texto pequeño).
+        bottom_region = enhanced[int(h * 0.90):, :]
+        bottom_up = cv2.resize(
+            bottom_region,
+            (bottom_region.shape[1] * 2, bottom_region.shape[0] * 2),
+            interpolation=cv2.INTER_CUBIC,
+        )
+        logger.debug(
+            "Top crops: 6%%=%dx%d, 13%%=%dx%d | Bottom: %dx%d (upscaled 2x)",
+            top_small.shape[1], top_small.shape[0],
+            top_large.shape[1], top_large.shape[0],
+            bottom_up.shape[1], bottom_up.shape[0],
+        )
+
+        # Ejecutar top-6% y bottom en paralelo (caso común: nombre al borde)
         with ThreadPoolExecutor(max_workers=2) as region_pool:
-            top_future = region_pool.submit(self._run_ocr, top_region, "top")
-            bottom_future = region_pool.submit(self._run_ocr, bottom_region, "bottom")
-            top_result, _ = top_future.result()
+            top_future = region_pool.submit(self._run_ocr, top_small, "top")
+            bottom_future = region_pool.submit(self._run_ocr, bottom_up, "bottom")
+            top_result_small, _ = top_future.result()
             bottom_result, _ = bottom_future.result()
 
-        top_candidates = self._parse_ocr_result(top_result)
+        top_small_cands = self._parse_ocr_result(top_result_small)
+        score_small = sum(len(c["text"]) * c["confidence"] for c in top_small_cands)
+
+        # Si el crop 6% no dio resultado confiable, probar con 13%
+        if score_small < 5.0:
+            top_result_large, _ = self._run_ocr(top_large, "top")
+            top_large_cands = self._parse_ocr_result(top_result_large)
+            score_large = sum(len(c["text"]) * c["confidence"] for c in top_large_cands)
+            top_candidates = top_large_cands if score_large > score_small else top_small_cands
+            logger.debug(
+                "Adaptive top OCR: 6%%=%.1f, 13%%=%.1f → usando %s",
+                score_small, score_large,
+                "13%%" if score_large > score_small else "6%%",
+            )
+        else:
+            top_candidates = top_small_cands
+            logger.debug("Adaptive top OCR: 6%%=%.1f → OK", score_small)
+
         bottom_candidates = self._parse_ocr_result(bottom_result, clean_for_set=True)
         logger.debug("Top candidates: %s", [c['text'] for c in top_candidates])
         logger.debug("Bottom candidates: %s", [c['text'] for c in bottom_candidates])
