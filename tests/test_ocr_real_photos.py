@@ -5,18 +5,63 @@ It automatically discovers images in the test_cards/ folder hierarchy.
 
 Folder structure:
     tests/test_cards/
-    ├── good/           # Should work with high confidence (>80%)
-    ├── challenging/    # Might work (50-80%)
-    └── edge_cases/     # Probably will fail (<50%)
+    ├── good/           # Capturas reales de la app, nombre de archivo = nombre de carta
+    ├── challenging/    # Casos difíciles (foil, ángulo, ruido) — puede fallar
+    └── edge_cases/     # Casos extremos — solo se verifica que no crashee
 
-Simply add your card photos to the appropriate folder and run tests.
+Convención de nombres (Mejora 1):
+    Si el nombre del archivo corresponde a una carta real, el test verifica
+    que el OCR extraiga un texto similar. Ejemplos:
+        good/Lightning Bolt.jpg        → verifica "Lightning Bolt"
+        good/Force of Will.jpg         → verifica "Force of Will"
+        good/Capullo del arbol.jpg     → verifica "Capullo del arbol"
+
+    Archivos con nombres de cámara (IMG_..., UUIDs) se tratan como
+    "desconocidos": solo se verifica confianza, no el texto extraído.
 """
 
 import base64
+import difflib
+import re
 from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+
+
+# ================================================================================
+# Helpers — convención de nombres
+# ================================================================================
+
+# Patrones que indican nombre de cámara (no nombre de carta)
+_CAMERA_NAME_PATTERNS = [
+    re.compile(r'^IMG_\d'),                               # IMG_20260213_...
+    re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-', re.I),     # UUID: 271ddda2-b066-...
+    re.compile(r'^\d{8,}'),                               # Timestamp puro
+]
+
+
+def _expected_name_from_filename(stem: str) -> str | None:
+    """Extraer nombre de carta esperado del nombre de archivo.
+
+    Retorna None si el archivo tiene nombre de cámara (IMG_..., UUID, etc.)
+    o si el nombre es demasiado corto para ser un nombre de carta.
+    Retorna el nombre limpio (underscores → espacios) en caso contrario.
+    """
+    for pattern in _CAMERA_NAME_PATTERNS:
+        if pattern.match(stem):
+            return None
+    # Reemplazar underscores por espacios y limpiar
+    name = stem.replace('_', ' ').strip()
+    # Descartar nombres de menos de 3 caracteres
+    if len(name) < 3:
+        return None
+    return name
+
+
+def _fuzzy_ratio(a: str, b: str) -> float:
+    """Calcular similitud entre dos strings (0.0 a 1.0), case-insensitive."""
+    return difflib.SequenceMatcher(None, a.lower(), b.lower()).ratio()
 
 
 # ================================================================================
@@ -163,28 +208,51 @@ class TestGoodQualityImages:
 
     @pytest.mark.asyncio
     async def test_extracts_text_from_good_image(self, good_card_image: CardImage):
-        """Good photos should extract text with confidence > threshold."""
+        """Good photos should extract text with confidence > threshold.
+
+        Si el nombre de archivo sigue la convención (ej: 'Lightning Bolt.jpg'),
+        también se verifica que el texto extraído se parezca al nombre esperado
+        (fuzzy match >= 0.60). Archivos con nombres de cámara (IMG_...) solo
+        verifican confianza.
+        """
         from ocr_service.core.processor import get_ocr_processor
 
         processor = get_ocr_processor()
         result = await processor.extract_text(good_card_image.image_bytes, region="top")
 
-        # Log result for debugging
-        print(f"\n[GOOD] {good_card_image.name}:")
-        print(f"  Extracted: '{result['text']}'")
-        print(f"  Confidence: {result['confidence']:.2%}")
-        print(f"  Candidates: {[c['text'] for c in result['candidates'][:3]]}")
+        expected_name = _expected_name_from_filename(good_card_image.name)
 
-        # Assertions
+        print(f"\n[GOOD] {good_card_image.name}:")
+        print(f"  Extracted:  '{result['text']}'")
+        print(f"  Expected:   '{expected_name or '(desconocido)'}'")
+        print(f"  Confidence: {result['confidence']:.2%}")
+        if expected_name and result['text']:
+            ratio = _fuzzy_ratio(result['text'], expected_name)
+            print(f"  Fuzzy sim:  {ratio:.2%}")
+
         threshold = CONFIDENCE_THRESHOLDS["good"]
-        assert result["confidence"] >= threshold, (
-            f"Good image '{good_card_image.name}' confidence {result['confidence']:.2%} "
-            f"below threshold {threshold:.2%}. "
-            f"Extracted: '{result['text']}'"
-        )
-        assert result["text"] != "", (
-            f"Good image '{good_card_image.name}' should extract some text"
-        )
+
+        if expected_name:
+            # Nombre conocido: verificar que el texto extraído coincida
+            extracted = result["text"]
+            assert extracted != "", (
+                f"[GOOD] '{good_card_image.name}': no extrajo texto. "
+                f"Esperaba: '{expected_name}'"
+            )
+            ratio = _fuzzy_ratio(extracted, expected_name)
+            assert ratio >= 0.60, (
+                f"[GOOD] '{good_card_image.name}': texto extraído '{extracted}' "
+                f"no coincide con '{expected_name}' (sim={ratio:.2%}, mín=60%)"
+            )
+        else:
+            # Nombre de cámara: solo verificar confianza
+            assert result["confidence"] >= threshold, (
+                f"[GOOD] '{good_card_image.name}' confianza {result['confidence']:.2%} "
+                f"< umbral {threshold:.2%}. Extraído: '{result['text']}'"
+            )
+            assert result["text"] != "", (
+                f"[GOOD] '{good_card_image.name}' debería extraer algo de texto"
+            )
 
     @pytest.mark.asyncio
     async def test_returns_candidates_for_good_image(self, good_card_image: CardImage):
@@ -214,7 +282,12 @@ class TestChallengingImages:
     async def test_attempts_extraction_from_challenging_image(
         self, challenging_card_image: CardImage
     ):
-        """Challenging photos should attempt extraction (may have lower confidence)."""
+        """Challenging photos should attempt extraction (may have lower confidence).
+
+        Si el nombre de archivo sigue la convención (ej: 'Capullo del arbol.jpg'),
+        se loguea la similitud con el texto extraído — pero NO se falla aunque
+        sea baja, porque son imágenes difíciles por diseño.
+        """
         from ocr_service.core.processor import get_ocr_processor
 
         processor = get_ocr_processor()
@@ -222,13 +295,17 @@ class TestChallengingImages:
             challenging_card_image.image_bytes, region="top"
         )
 
-        # Log result for debugging
-        print(f"\n[CHALLENGING] {challenging_card_image.name}:")
-        print(f"  Extracted: '{result['text']}'")
-        print(f"  Confidence: {result['confidence']:.2%}")
+        expected_name = _expected_name_from_filename(challenging_card_image.name)
 
-        # More lenient assertion - just check it processed without error
-        # The text might be empty or low confidence, which is acceptable
+        print(f"\n[CHALLENGING] {challenging_card_image.name}:")
+        print(f"  Extracted:  '{result['text']}'")
+        print(f"  Expected:   '{expected_name or '(desconocido)'}'")
+        print(f"  Confidence: {result['confidence']:.2%}")
+        if expected_name and result['text']:
+            ratio = _fuzzy_ratio(result['text'], expected_name)
+            print(f"  Fuzzy sim:  {ratio:.2%}  {'✓' if ratio >= 0.50 else '✗'}")
+
+        # Solo verificar que no crasheó y tiene estructura correcta
         assert result is not None, "Processor should return a result"
         assert "text" in result, "Result should have 'text' field"
         assert "confidence" in result, "Result should have 'confidence' field"

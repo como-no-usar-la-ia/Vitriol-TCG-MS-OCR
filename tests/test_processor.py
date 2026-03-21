@@ -153,6 +153,31 @@ class TestOCRProcessor:
         assert candidates[0]["confidence"] == 0.95
         assert candidates[1]["text"] == "Instant"
 
+    def test_parse_ocr_result_clean_for_set_preserves_digits(self):
+        """Con clean_for_set=True los dígitos del set code no se convierten a letras.
+
+        Bug 2: _extract_multi_region usaba clean_for_set=False en bottom_candidates,
+        lo que aplicaba _clean_text con replace("0","O") y replace("1","l"),
+        corrompiendo collector numbers como "1MH2 100" → "lMH2 lOO".
+        Con clean_for_set=True se usa _clean_text_for_set (solo whitespace),
+        preservando los dígitos.
+        """
+        processor = OCRProcessor()
+        bbox = np.array([[10, 10], [100, 10], [100, 30], [10, 30]])
+
+        # "1MH2 100" contiene dígitos que clean_for_set=False convertiría a letras
+        ocr_result = [
+            [bbox, "1MH2 100", 0.90],
+        ]
+
+        candidates_heavy = processor._parse_ocr_result(ocr_result, clean_for_set=False)
+        candidates_light = processor._parse_ocr_result(ocr_result, clean_for_set=True)
+
+        # Con limpieza pesada: "1"→"l" y "0"→"O" corrompen el texto
+        assert "1" not in candidates_heavy[0]["text"] or "O" in candidates_heavy[0]["text"]
+        # Con limpieza liviana: los dígitos se preservan tal cual
+        assert candidates_light[0]["text"] == "1MH2 100"
+
     def test_parse_ocr_result_filters_low_confidence(self):
         """Test that low confidence results are filtered."""
         processor = OCRProcessor()
@@ -168,6 +193,71 @@ class TestOCRProcessor:
         # Only high confidence should remain
         assert len(candidates) == 1
         assert candidates[0]["text"] == "Good Text"
+
+    def test_ocr_tesseract_uses_psm6(self):
+        """_ocr_tesseract debe usar PSM 6 para la región top.
+
+        PSM 7 (single line) falla con imágenes reales de cartas tomadas con
+        cámara: el ángulo y el ruido del borde confunden a Tesseract y retorna
+        vacío. PSM 6 (uniform block) es más robusto en condiciones reales.
+        Los tokens de maná se eliminan por el filtro de longitud (<= 2 chars).
+        """
+        from unittest.mock import patch, MagicMock
+        processor = OCRProcessor()
+
+        mock_data = {
+            'text': ['Lightning', 'Bolt'],
+            'conf': [95, 90],
+            'left': [10, 80],
+            'top': [5, 5],
+            'width': [60, 40],
+            'height': [20, 20],
+        }
+
+        with patch('ocr_service.core.processor.pytesseract') as mock_tess:
+            mock_tess.image_to_data.return_value = mock_data
+            mock_tess.Output = MagicMock()
+            mock_tess.Output.DICT = 'dict'
+
+            image = np.zeros((50, 200, 3), dtype=np.uint8)
+            processor._ocr_tesseract(image)
+
+            call_kwargs = mock_tess.image_to_data.call_args
+            assert '--psm 6' in str(call_kwargs), f"PSM 6 no encontrado en la llamada: {call_kwargs}"
+
+    def test_ocr_tesseract_filters_short_tokens(self):
+        """_ocr_tesseract filtra tokens de 1-2 caracteres (símbolos de maná).
+
+        Símbolos de maná como {W}, {2}, {G} generan tokens cortos que
+        contaminan el pool de candidatos. Se deben filtrar para que
+        _select_best_candidate no los combine con el nombre real.
+        """
+        from unittest.mock import patch, MagicMock
+        processor = OCRProcessor()
+
+        # Simula: nombre "Lightning Bolt" + símbolos de maná "R" y "2"
+        mock_data = {
+            'text': ['Lightning', 'Bolt', 'R', '2', ''],
+            'conf': [95, 90, 85, 80, -1],
+            'left': [10, 80, 160, 180, 0],
+            'top': [5, 5, 5, 5, 0],
+            'width': [60, 40, 10, 10, 0],
+            'height': [20, 20, 20, 20, 0],
+        }
+
+        with patch('ocr_service.core.processor.pytesseract') as mock_tess:
+            mock_tess.image_to_data.return_value = mock_data
+            mock_tess.Output = MagicMock()
+            mock_tess.Output.DICT = 'dict'
+
+            image = np.zeros((50, 200, 3), dtype=np.uint8)
+            candidates = processor._ocr_tesseract(image)
+
+        texts = [c['text'] for c in candidates]
+        assert 'R' not in texts, "Token 'R' (símbolo de maná) no debe aparecer"
+        assert '2' not in texts, "Token '2' (símbolo de maná) no debe aparecer"
+        assert 'Lightning' in texts
+        assert 'Bolt' in texts
 
 
 class TestOCRProcessorIntegration:
