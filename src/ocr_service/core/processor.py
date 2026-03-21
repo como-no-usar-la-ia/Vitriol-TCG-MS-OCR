@@ -53,6 +53,10 @@ _OCR_DIGIT_CORRECTIONS = {
 _RE_SET_NUM = re.compile(r'\b([A-Z0-9]{2,5})[\s·\-–—]+([0-9O][0-9O]{0,3})\b')
 _RE_DASH = re.compile(r'\b([A-Z0-9]{2,5})[\-–—]([0-9O][0-9O]{0,3})\b')
 _RE_LANG_FOOTER = re.compile(r'\b([A-Z0-9]{2,5})·([A-Z]{2})')
+# Fallback sin separador: "RVREN" → set="RVR", lang="EN" (OCR pierde el ·)
+_RE_LANG_FOOTER_CONCAT = re.compile(
+    r'\b([A-Z][A-Z0-9]{1,4})(EN|ES|FR|DE|IT|PT|JA|JP|KO|KR|RU|CS|CT)\b'
+)
 _RE_SLASH_NUM = re.compile(r'\b([0-9O][0-9O]{1,3})\s*/\s*[0-9O]{1,4}\b')
 _RE_STANDALONE_NUM = re.compile(r'\b([0-9OlI][0-9OlI]{1,3})\b')
 _RE_ALPHA_CODE = re.compile(r'\b([A-Z][A-Z0-9]{1,4})\b')
@@ -446,15 +450,20 @@ class OCRProcessor:
         top_small = enhanced[:int(h * 0.06), :]   # nombre pegado al borde superior
         top_large = enhanced[:int(h * 0.13), :]   # nombre con más margen superior
 
-        # Bottom: últimos 10% + upscale 2x (el set info es texto pequeño).
-        bottom_region = enhanced[int(h * 0.90):, :]
+        # Bottom: últimos 15% + upscale 2x + unsharp mask.
+        # 15% en lugar de 10% da margen cuando la carta no llena el 90% del frame.
+        # El texto de reglas termina ~86%, P/T ~92%, footer ~92-97%, borde ~97-100%.
+        bottom_region = enhanced[int(h * 0.85):, :]
         bottom_up = cv2.resize(
             bottom_region,
             (bottom_region.shape[1] * 2, bottom_region.shape[0] * 2),
-            interpolation=cv2.INTER_CUBIC,
+            interpolation=cv2.INTER_LANCZOS4,
         )
+        # Unsharp mask: mejora legibilidad del texto pequeño del footer
+        blur = cv2.GaussianBlur(bottom_up, (0, 0), 2.0)
+        bottom_up = cv2.addWeighted(bottom_up, 1.5, blur, -0.5, 0)
         logger.debug(
-            "Top crops: 6%%=%dx%d, 13%%=%dx%d | Bottom: %dx%d (upscaled 2x)",
+            "Top crops: 6%%=%dx%d, 13%%=%dx%d | Bottom: %dx%d (15%%, upscaled 2x+unsharp)",
             top_small.shape[1], top_small.shape[0],
             top_large.shape[1], top_large.shape[0],
             bottom_up.shape[1], bottom_up.shape[0],
@@ -843,7 +852,9 @@ class OCRProcessor:
                         set_code_candidates.append(potential_code)
 
         # Pattern 3: "SET·LANG" footer - detecta idioma y opcionalmente set code
-        lang_match = _RE_LANG_FOOTER.search(all_text)
+        # También normaliza ★, ●, • que OCR puede leer en lugar de · (especialmente en foils)
+        all_text_dot = re.sub(r'[★●•]', '·', all_text)
+        lang_match = _RE_LANG_FOOTER.search(all_text_dot)
         if lang_match:
             full_lang_code = lang_match.group(2)
             if full_lang_code in _MTG_FOOTER_LANG_MAP:
@@ -856,6 +867,35 @@ class OCRProcessor:
                         if potential_code not in set_code_candidates:
                             set_code_candidates.append(potential_code)
                         logger.debug("Found '·%s' set_code: %s", full_lang_code, potential_code)
+
+        # Pattern 3b: "SETLANG" sin separador (OCR pierde el ·, "RVREN" → RVR + EN)
+        if not footer_language:
+            concat_match = _RE_LANG_FOOTER_CONCAT.search(normalized_text)
+            if concat_match:
+                full_lang_code = concat_match.group(2)
+                if full_lang_code in _MTG_FOOTER_LANG_MAP:
+                    footer_language = _MTG_FOOTER_LANG_MAP[full_lang_code]
+                    logger.debug("Detected footer language (no-dot): '%s' → '%s'", full_lang_code, footer_language)
+                    if not set_code:
+                        potential_code = concat_match.group(1)
+                        if self._is_valid_set_candidate(potential_code):
+                            set_code = potential_code
+                            if potential_code not in set_code_candidates:
+                                set_code_candidates.append(potential_code)
+                            logger.debug("Found set_code (no-dot): %s", potential_code)
+
+        # Corrección Y→V en set codes: error OCR frecuente (V y Y similares en fuentes pequeñas)
+        # Agrega la versión corregida como candidato adicional para que el BFF pueda validarla.
+        if set_code and 'Y' in set_code:
+            ycorrected = set_code.replace('Y', 'V')
+            if self._is_valid_set_candidate(ycorrected) and ycorrected not in set_code_candidates:
+                set_code_candidates.append(ycorrected)
+                logger.debug("Added Y→V corrected set code candidate: %s → %s", set_code, ycorrected)
+        for cand in list(set_code_candidates):
+            if 'Y' in cand:
+                ycorrected = cand.replace('Y', 'V')
+                if self._is_valid_set_candidate(ycorrected) and ycorrected not in set_code_candidates:
+                    set_code_candidates.append(ycorrected)
 
         # Pattern 4: Number con slash "317/200"
         if not collector_number:
@@ -898,6 +938,31 @@ class OCRProcessor:
                 except ValueError:
                     continue
 
+        # Pattern 5b: tokens todo-OCR-digit con un único prefijo de rareza
+        # Ej: "yoo5o" = "U0050" (y=U rarity, oo5o=0050) o "U005o" = "U0050".
+        # Se activa cuando Pattern 5 no encontró número (token era muy corto o ambiguo).
+        if not collector_number:
+            ocr_digit_chars = frozenset('0123456789OoIl|ZzSs')
+            for token in normalized_text.split():
+                if len(token) < 4 or len(token) > 6:
+                    continue
+                # Opcionalmente strippear un único char no-OCR-digit al inicio (rarity)
+                core = token[1:] if token and token[0] not in ocr_digit_chars else token
+                if len(core) < 3:
+                    continue
+                # Solo si el core es 100% OCR-digit (evita palabras reales como "oast3O4")
+                if not all(c in ocr_digit_chars for c in core):
+                    continue
+                normalized_num = self._normalize_collector_number(core)
+                try:
+                    num_int = int(normalized_num)
+                    if 1 <= num_int <= 999 and not (1900 <= num_int <= 2100):
+                        collector_number = str(num_int)
+                        logger.debug("Pattern 5b: collector_number=%s from '%s'", collector_number, token)
+                        break
+                except ValueError:
+                    continue
+
         # Pattern 6: Standalone set code candidates (solo si set_code no encontrado).
         # Se restringe al footer_text cuando está disponible para evitar que tokens
         # del oracle text (ej: "UNO", "TU", "SU" en español) se conviertan en candidatos.
@@ -931,7 +996,9 @@ class OCRProcessor:
     def _pre_clean_digit_tokens(self, normalized_text: str) -> list[str]:
         """Pre-limpiar tokens que son mayormente dígitos OCR."""
         ocr_digit_chars = frozenset('0123456789OoIl|ZzSs')
-        strip_boundary_chars = frozenset('0123456789OlI|')
+        # Incluir S y Z (mayúsculas): el footer MTG está en mayúsculas y OCR confunde 5↔S y 2↔Z.
+        # Lowercase 's','z' no se incluyen: pueden ser letras reales (ej: "Coast304").
+        strip_boundary_chars = frozenset('0123456789OlI|SZ')
         cleaned = []
         for token in normalized_text.split():
             if len(token) < 4:
