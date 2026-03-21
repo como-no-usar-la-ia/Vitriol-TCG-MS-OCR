@@ -1078,6 +1078,13 @@ class OCRProcessor:
                         t = p["text"].strip()
                         if re.match(r'^[a-z] [A-Z]', t):
                             t = t[2:].strip()
+                        # Descartar tokens que parecen costos de maná.
+                        # El OCR lee todos los símbolos de maná como "0" u "O", y los costos
+                        # variables como "X" (mayúscula). Un costo como {X}{X}{X}{G}{G}{G}{G}{G}
+                        # aparece como "XXX00000". No combinar con el nombre de la carta.
+                        # Nota: "Ox" no se filtra porque la 'x' minúscula no está en el set.
+                        if re.match(r'^[X0-9Oo]+$', t):
+                            continue
                         if len(t) >= 2:
                             norm_texts.append(t)
                     if len(norm_texts) != window:
