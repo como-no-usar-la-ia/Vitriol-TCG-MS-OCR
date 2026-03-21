@@ -109,19 +109,18 @@ class OCRProcessor:
         self._rapidocr = None
         self._initialized = False
 
-        if _TESSERACT_AVAILABLE:
-            self._backend = "Tesseract"
-            logger.info("Using Tesseract OCR engine")
-        elif _RAPIDOCR_AVAILABLE:
+        if _RAPIDOCR_AVAILABLE:
             self._rapidocr = RapidOCR()
             self._backend = "RapidOCR-ONNX"
-            logger.info("Tesseract not available, using RapidOCR fallback")
+            if _TESSERACT_AVAILABLE:
+                logger.info("Using RapidOCR as primary engine (Tesseract available as fallback)")
+            else:
+                logger.info("Using RapidOCR OCR engine")
+        elif _TESSERACT_AVAILABLE:
+            self._backend = "Tesseract"
+            logger.info("Using Tesseract OCR engine (RapidOCR not available)")
         else:
             raise RuntimeError("No OCR engine available")
-
-        # Inicializar RapidOCR también si está disponible (para fallback)
-        if _RAPIDOCR_AVAILABLE and self._rapidocr is None:
-            self._rapidocr = RapidOCR()
 
     @property
     def backend(self) -> str:
