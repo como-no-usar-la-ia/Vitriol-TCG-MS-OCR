@@ -1,7 +1,10 @@
 """HTTP API routes for OCR Service."""
 
+import logging
 import time
 from datetime import datetime, timezone
+
+logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, HTTPException, status
 
@@ -88,6 +91,20 @@ async def extract_text(request: OCRRequest) -> OCRResponse:
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail=f"Image too large: {size_mb:.2f}MB (max: {settings.max_image_size_mb}MB)",
         )
+
+    # Guardar imagen para dataset de tests si el modo debug está activo.
+    # Activar con OCR_SAVE_DEBUG_IMAGES=true en .env para capturar imágenes reales.
+    if settings.save_debug_images:
+        import uuid
+        from pathlib import Path
+        debug_dir = Path(settings.debug_images_dir)
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        filename = f"{uuid.uuid4()}.{image_format}"
+        try:
+            (debug_dir / filename).write_bytes(image_bytes)
+            logger.info("Debug image saved: %s", debug_dir / filename)
+        except Exception:
+            logger.warning("Failed to save debug image", exc_info=True)
 
     # Process image
     try:

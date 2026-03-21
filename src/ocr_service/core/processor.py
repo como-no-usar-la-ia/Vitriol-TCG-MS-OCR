@@ -144,15 +144,18 @@ class OCRProcessor:
         self._initialized = True
 
     def _ocr_tesseract(self, image: np.ndarray) -> list[dict[str, Any]]:
-        """Ejecutar OCR con Tesseract. Retorna lista de candidatos."""
+        """Ejecutar OCR con Tesseract. Retorna lista de candidatos.
+
+        PSM 6 (uniform block of text) funciona mejor que PSM 7 para imágenes
+        reales de cartas: el ángulo de la cámara y el ruido del borde confunden
+        PSM 7 (single line), que retorna vacío frecuentemente.
+        Los tokens de maná ({W}, {2}, etc.) se filtran por longitud más abajo.
+        """
         if len(image.shape) == 3:
             gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         else:
             gray = image
 
-        # PSM 6: uniform block of text — la región top de una carta tiene
-        # el nombre + a veces tipo/costo de mana como líneas separadas.
-        # PSM 7 (single line) es demasiado restrictivo y pierde texto.
         data = pytesseract.image_to_data(
             gray,
             output_type=pytesseract.Output.DICT,
@@ -166,6 +169,11 @@ class OCRProcessor:
             conf = int(data['conf'][i])
 
             if not text or conf < 0:
+                continue
+
+            # Filtrar tokens cortos: son símbolos de maná u OCR noise.
+            # Ningún nombre de carta MTG tiene 1-2 caracteres.
+            if len(text) <= 2:
                 continue
 
             # Convertir confianza de 0-100 a 0-1
@@ -450,7 +458,7 @@ class OCRProcessor:
             bottom_result, _ = bottom_future.result()
 
         top_candidates = self._parse_ocr_result(top_result)
-        bottom_candidates = self._parse_ocr_result(bottom_result, clean_for_set=False)
+        bottom_candidates = self._parse_ocr_result(bottom_result, clean_for_set=True)
         logger.debug("Top candidates: %s", [c['text'] for c in top_candidates])
         logger.debug("Bottom candidates: %s", [c['text'] for c in bottom_candidates])
 

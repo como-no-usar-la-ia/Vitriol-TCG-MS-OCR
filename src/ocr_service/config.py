@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     crop_bottom_start: float = 0.80  # Crop bottom 20% for set info
     min_confidence: float = 0.3  # Minimum confidence to return text
 
+    # Debug: guardar imágenes recibidas para construir dataset de tests
+    # Activar con OCR_SAVE_DEBUG_IMAGES=true en .env o docker-compose
+    save_debug_images: bool = False
+    debug_images_dir: str = "/tmp/ocr_debug"
+
 
 @lru_cache
 def get_settings() -> Settings:
