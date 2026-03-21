@@ -517,7 +517,7 @@ class OCRProcessor:
             detected_language = footer_language
             logger.debug("Detected language from footer: '%s'", detected_language)
         else:
-            detected_language = self._detect_language(text) if text else "en"
+            detected_language = self._detect_language(text) if text else None
             logger.debug("Detected language (heuristic): '%s' from text: '%s'", detected_language, text)
 
         return {
@@ -1142,7 +1142,7 @@ class OCRProcessor:
     # Solo se usan cuando hay 2+ palabras (una sola palabra sin tilde no tiene señal suficiente).
     _SPANISH_FUNCTION_WORDS = frozenset({'del', 'los', 'las', 'una', 'unos', 'unas'})
 
-    def _detect_language(self, text: str) -> str:
+    def _detect_language(self, text: str) -> str | None:
         """Detect card language from OCR text via Unicode character analysis and lexical signals.
 
         Combina dos estrategias en orden de confianza:
@@ -1155,7 +1155,8 @@ class OCRProcessor:
 
         Returns:
             ISO 639-1 language code: 'en', 'es', 'fr', 'de', 'it', 'pt',
-            'ja', 'ko', 'ru'. Falls back to 'en' if uncertain.
+            'ja', 'ko', 'ru'. Retorna None si no hay señal confiable (sin footer,
+            texto ASCII puro) — el BFF usará búsqueda multi-idioma en ese caso.
         """
         if not text:
             return "en"
@@ -1202,4 +1203,6 @@ class OCRProcessor:
         if len(words) >= 2 and (set(words) & self._SPANISH_FUNCTION_WORDS):
             return 'es'
 
-        return 'en'
+        # Sin señal confiable de idioma. Retornamos None para que el BFF
+        # use búsqueda multi-idioma en vez de asumir inglés.
+        return None

@@ -521,24 +521,25 @@ class TestDetectLanguageOCRDroppedAccents:
     def test_english_words_not_spanish(self):
         """Palabras en inglés similares no deben activar detección española."""
         processor = OCRProcessor()
-        assert processor._detect_language("The Last Blade") == "en"
-        assert processor._detect_language("Dark Ritual") == "en"
+        # Sin señal confiable → None (el BFF decidirá con búsqueda multi-idioma)
+        assert processor._detect_language("The Last Blade") is None
+        assert processor._detect_language("Dark Ritual") is None
 
     def test_single_word_no_false_positive(self):
         """Una sola palabra sin tilde no tiene señal suficiente para 'es'."""
         processor = OCRProcessor()
-        # No se puede distinguir de inglés — debe quedar como 'en'
-        assert processor._detect_language("Merodeadores") == "en"
+        # Sin caracteres distintivos → None, no "en" ni "es"
+        assert processor._detect_language("Merodeadores") is None
 
 
 class TestDetectLanguage:
     """Tests for _detect_language heuristic."""
 
     def test_detect_language_english_fallback(self):
-        """ASCII-only text returns 'en'."""
+        """ASCII-only text sin señal confiable retorna None."""
         processor = OCRProcessor()
-        assert processor._detect_language("Lightning Bolt") == "en"
-        assert processor._detect_language("Shivan Dragon") == "en"
+        assert processor._detect_language("Lightning Bolt") is None
+        assert processor._detect_language("Shivan Dragon") is None
 
     def test_detect_language_spanish(self):
         """Spanish accents and ñ trigger 'es'."""
@@ -552,7 +553,7 @@ class TestDetectLanguage:
         processor = OCRProcessor()
         # â, ê, ç etc. are French-specific (not shared with Spanish/Italian)
         assert processor._detect_language("Châtiment") == "fr"          # â
-        assert processor._detect_language("Foudre") == "en"              # no accents → en
+        assert processor._detect_language("Foudre") is None               # no accents → sin señal
         assert processor._detect_language("Dragon de Shiv'ân") == "fr"  # â
         # ç triggers French (cédille)
         assert processor._detect_language("Maçon") == "fr"               # ç
@@ -560,9 +561,9 @@ class TestDetectLanguage:
     def test_detect_language_german(self):
         """German umlauts and ß trigger 'de'."""
         processor = OCRProcessor()
-        assert processor._detect_language("Blitz") == "en"       # no umlauts → en
-        assert processor._detect_language("Blitzschlag") == "en"
-        assert processor._detect_language("Bergdrachen") == "en"
+        assert processor._detect_language("\1") is None       # no umlauts → en
+        assert processor._detect_language("\1") is None
+        assert processor._detect_language("\1") is None
         # Ü is German (removed from Spanish set)
         assert processor._detect_language("Übelkeit") == "de"    # Ü → de
         assert processor._detect_language("Schloßberg") == "de"  # ß → de
@@ -571,7 +572,7 @@ class TestDetectLanguage:
     def test_detect_language_italian(self):
         """Italian grave accents trigger 'it'."""
         processor = OCRProcessor()
-        assert processor._detect_language("Fulmine") == "en"           # no accents
+        assert processor._detect_language("\1") is None           # no accents
         assert processor._detect_language("Drago di Shivàn") == "it"  # à → it
         assert processor._detect_language("Signorì") == "it"           # ì → it (uniquely Italian)
 
