@@ -1,10 +1,18 @@
 # OCR Service - Card image text extraction
+# Tesseract (primario, rápido en CPU) + RapidOCR (fallback, mejor con fuentes fantasy)
 FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install OpenCV dependencies (required for opencv-python-headless)
+# Instalar Tesseract OCR + packs de idioma + dependencias OpenCV
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    tesseract-ocr \
+    tesseract-ocr-eng \
+    tesseract-ocr-spa \
+    tesseract-ocr-fra \
+    tesseract-ocr-deu \
+    tesseract-ocr-ita \
+    tesseract-ocr-por \
     libgl1 \
     libglib2.0-0 \
     libgomp1 \
@@ -23,6 +31,7 @@ RUN pip install --no-cache-dir \
     structlog>=24.1.0 \
     python-multipart>=0.0.6 \
     prometheus-client>=0.21.0 \
+    pytesseract>=0.3.10 \
     rapidocr-onnxruntime>=1.3.0 \
     opencv-python-headless>=4.8.0 \
     pillow>=10.0.0 \

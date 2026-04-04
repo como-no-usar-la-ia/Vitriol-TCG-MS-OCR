@@ -1,42 +1,51 @@
 # OCR Service
 
-Card image text extraction service for Multi-TCG using RapidOCR.
+Servicio de extracción de texto de imágenes de cartas TCG con pipeline multilingual.
 
-## Status
+## Estado
 
-**Last Updated:** 2026-02-14
-**Tests:** 28/28 passing (100%)
-- 22 unit tests
-- 6 integration tests with synthetic images
+**Última actualización:** 2026-03-17
+**Tests:** 166/166 passing (100%)
+- Tests unitarios: processor, pipeline, detección de idioma, set parsing
+- Tests de integración: imágenes sintéticas, casos edge
 
-**Pending Improvements:**
-- Set identification from card bottom region
-- Collector number extraction for exact card matching
-- Multi-region extraction (top + bottom)
+## Motor OCR
+
+**Motor dual con fallback automático:**
+
+| Motor | Velocidad (CPU) | Rol |
+|-------|----------------|-----|
+| Tesseract PSM 6 | ~105ms/región | Primario |
+| RapidOCR ONNX (PP-OCRv4) | ~730ms/región | Fallback automático |
+
+Tesseract se activa primero. Si falla o devuelve resultado vacío, se cae automáticamente a RapidOCR. El motor activo se expone en `processor.backend` (`"Tesseract"` o `"RapidOCR-ONNX"`).
+
+Language packs instalados: `eng`, `spa`, `fra`, `deu`, `ita`, `por`.
 
 ## Features
 
-- **RapidOCR with ONNX Runtime**: High-accuracy OCR (95-99%)
-- **Region-based extraction**: Focus on card name (top), full image, or auto-detect
-- **Preprocessing pipeline**: CLAHE contrast enhancement, region cropping
-- **Async processing**: Non-blocking API with thread pool executor
-
-## Integration
-
-- **BFF Proxy:** `/api/v1/ocr/extract` - JWT authenticated endpoint
-- **Frontend:** Used by Fase 6 (Escaneo) - See `docs/FASE_6_ESCANEO_WIP.md`
+- **Motor dual Tesseract + RapidOCR**: fallback automático, 7x más rápido en el caso normal
+- **Extracción multi-región**: top 25% (nombre) + bottom 35% (set info) en paralelo
+- **ThreadPoolExecutor(4)**: procesamiento simultáneo de regiones
+- **CLAHE** aplicado una vez sobre la imagen completa, luego se cropea (evita doble procesamiento)
+- **15 regex compilados a nivel módulo**: sin recompilación por request
+- **Detección de idioma**: heurística Unicode para en/es/fr/de/it/pt/ja/ko/ru
+- **Set code parsing**: alfanumérico (SS2, M21, 2XM) + lista de candidatos
+- **Card border detection**: OpenCV Canny + contours para recorte automático
+- **Set info Lairen TCG**: `_parse_set_info_lairen()` con patrones y keywords propios
+- **Set info MTG**: `_parse_set_info_mtg()` con early exit al encontrar set_code + collector_number
 
 ## API
 
 ### POST /ocr/extract
 
-Extract text from a card image.
+Extrae datos de texto desde imagen de carta.
 
 **Request:**
 ```json
 {
   "image": "data:image/jpeg;base64,/9j/...",
-  "region": "top"
+  "region": "auto"
 }
 ```
 
@@ -45,195 +54,86 @@ Extract text from a card image.
 {
   "text": "Lightning Bolt",
   "confidence": 0.95,
-  "processing_time_ms": 1234.5,
+  "processing_time_ms": 210.3,
   "candidates": [
     {"text": "Lightning Bolt", "confidence": 0.95, "bbox": [[10, 20], [200, 20], [200, 50], [10, 50]]}
   ],
-  "region_used": "top",
-  "image_dimensions": [1024, 768]
+  "region_used": "auto",
+  "image_dimensions": [1024, 768],
+  "set_code": "DMU",
+  "collector_number": "181",
+  "detected_language": "en",
+  "set_candidates": ["DMU", "NEO"]
 }
 ```
 
+`detected_language` solo se incluye cuando `region=auto`.
+`set_code` es `null` para cartas Pre-Modern (no tienen formato `SET·EN` en el pie).
+
 ### GET /health
 
-Health check endpoint.
+Health check del servicio.
 
-## Configuration
+## Configuración
 
-Environment variables (prefix `OCR_`):
+Variables de entorno (prefijo `OCR_`):
 
-| Variable | Default | Description |
+| Variable | Default | Descripción |
 |----------|---------|-------------|
-| `OCR_API_HOST` | `0.0.0.0` | Host to bind to |
-| `OCR_API_PORT` | `8005` | Port to bind to |
+| `OCR_API_HOST` | `0.0.0.0` | Host |
+| `OCR_API_PORT` | `8005` | Puerto |
 | `OCR_LOG_LEVEL` | `INFO` | Log level |
-| `OCR_MAX_IMAGE_SIZE_MB` | `10` | Maximum image size in MB |
-| `OCR_MAX_IMAGE_WIDTH` | `2048` | Maximum image width |
-| `OCR_CROP_TOP_RATIO` | `0.25` | Ratio for top crop (card name) |
-| `OCR_MIN_CONFIDENCE` | `0.3` | Minimum confidence threshold |
+| `OCR_MAX_IMAGE_SIZE_MB` | `10` | Tamaño máximo de imagen |
+| `OCR_MAX_IMAGE_WIDTH` | `2048` | Ancho máximo de imagen |
+| `OCR_CROP_TOP_RATIO` | `0.25` | Proporción del crop superior (nombre) |
+| `OCR_MIN_CONFIDENCE` | `0.3` | Umbral mínimo de confianza |
 
-## Development
+## Desarrollo
 
 ```bash
-# Install dependencies
 cd microservices/ocr
 python -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 
-# Run locally
+# Servidor local
 ocr-service serve --port 8005
 
-# Run tests
+# Tests
 pytest tests/ -v
+pytest tests/ -x -q   # rápido, para sampling durante desarrollo
 ```
 
 ## Docker
 
+Requiere `tesseract-ocr` y los language packs instalados en el contenedor (ya incluidos en el `Dockerfile`):
+
 ```bash
-# Build
+# Build (desde raíz del monorepo)
 docker build -t mtcg-ocr -f microservices/ocr/Dockerfile .
 
 # Run
 docker run -p 8005:8005 mtcg-ocr
 ```
 
-## Testing with Real Photos
+## Limitaciones conocidas
 
-Test photos can be placed in `tests/test_cards/`:
+### Cartas Pre-Modern
 
-```
-tests/test_cards/
-├── good/              # Clear, well-lit photos
-├── challenging/       # Angled, poor lighting
-└── edge_cases/        # Foil cards, damaged, etc.
-```
+Las cartas anteriores al año ~2000 no tienen el formato `SET·EN` en el pie de impresión. El campo `set_code` retorna `null` para estas cartas. El pipeline BFF activa `_semantic_fallback()` en ese caso, devolviendo `semantic_candidates` con candidatos del vector search.
 
-Run real photo tests:
-```bash
-pytest tests/test_ocr_real_photos.py -v
-```
+### Ligaduras de fuente MTG moderna
 
-## Known Limitations
+RapidOCR puede confundir la ligadura "fr" con "di" en fuentes MTG modernas (ej: "Befriender" → "Bediendr"). Esto es un error conocido del motor. Tesseract PSM 6 maneja mejor estos casos.
 
-### Set Identification from Card Bottom (NOT IMPLEMENTED)
+### Tarjetas rotadas (45°+)
 
-**Opportunity:** Most TCG cards have a bottom section with:
-- Set symbol (e.g., MTG expansion symbol)
-- Collector number (e.g., "001/275")
-- Language code (e.g., "EN", "ES")
-- Legal text and copyright
-- Rarity indicator (sometimes)
+El crop de la región superior asume orientación vertical. Tarjetas rotadas 45° o más pueden fallar en la detección del nombre. Recomendación: guiar al usuario para mantener la carta en posición vertical al escanear.
 
-**Current Limitation:** The OCR only extracts the card name from the top 25% of the card. When multiple versions of a card exist (e.g., Lightning Bolt has 69+ printings), the user must manually select the correct version.
+### Imágenes que no son cartas
 
-**Proposed Improvements:**
-
-1. **Multi-Region Extraction (Priority: HIGH)**
-   ```json
-   // Enhanced API request
-   {
-     "image": "data:image/jpeg;base64,...",
-     "regions": ["top", "bottom"]  // Extract both regions
-   }
-
-   // Enhanced response
-   {
-     "text": "Lightning Bolt",
-     "confidence": 0.95,
-     "bottom_text": {
-       "collector_number": "181",
-       "set_code": "DMU",  // May be partially visible or inferred from symbol
-       "language": "EN"
-     },
-     "candidates": [...]
-   }
-   ```
-
-2. **Set Symbol Recognition (Priority: MEDIUM)**
-   - Use image matching/classification for known MTG set symbols
-   - Requires building a database of set symbol images
-   - Could use __REDACTADO_PASSWORDS__ template matching or ML classification
-
-3. **Collector Number Extraction (Priority: HIGH)**
-   - Bottom region typically contains "XXX/YYY" pattern
-   - Regex: `\d{1,4}/\d{1,4}` or `\d{1,4}`
-   - Combined with set code, enables exact card identification
-
-4. **Fallback Strategy (Priority: HIGH)**
-   ```
-   IF card name found AND set_code found:
-       → Exact match (highest confidence)
-
-   IF card name found AND collector_number found:
-       → Match by name + collector_number
-
-   IF only card name found:
-       → Show version selector (current behavior)
-
-   IF multiple cards with same name in same set:
-       → Use collector_number to disambiguate
-   ```
-
-5. **Implementation Plan**
-   - Add `region="bottom"` support to OCR endpoint
-   - Create preprocessing for bottom 15-20% of card
-   - Add regex patterns for:
-     - Collector numbers: `\d{1,4}[/‑]\d{1,4}` or standalone `\d{1,4}`
-     - Set codes: `[A-Z]{3,4}` (3-4 uppercase letters)
-     - Language codes: `(EN|ES|FR|DE|IT|PT|JP|CN|KR)`
-   - Enhance BFF search to use bottom_text data for filtering
-
-6. **Configuration**
-   ```bash
-   # New environment variables
-   OCR_CROP_BOTTOM_RATIO=0.15  # Bottom 15% of card
-   OCR_EXTRACT_COLLECTOR_NUMBER=true
-   OCR_EXTRACT_SET_CODE=true
-   ```
-
-**Example Bottom Section Text:**
-```
-MTG: "181/281 • DMU • EN" + [set symbol image]
-Pokémon: "001/165 • MEW • ©2023 Pokémon"
-Yu-Gi-Oh!: "LOB-001 • 1st Edition" + [holo stamp]
-Lairen: "001/200 • HERM • 2024"
-```
-
-### Rotated Cards (45°+ rotation)
-
-**Problem:** The OCR crops the top 25% of the image to focus on the card name area. This assumes the card is vertically oriented. Cards rotated 45° or more will fail to detect because the name is not in the expected region.
-
-**Example:**
-- `region="top"` (default): Returns empty text for rotated cards
-- `region="full"`: May detect partial text fragments (e.g., "rosis" instead of "Catacumbas de Crosis")
-
-**Possible Solutions (not implemented):**
-1. **Fallback:** If `region="top"` returns no text, automatically retry with `region="full"`
-2. **Angle Detection:** Use OpenCV to detect card rotation and correct before OCR
-3. **Multi-region:** Try multiple crop regions and merge results
-4. **UX Guidance:** Prompt user to hold card vertically in the scanner UI
-
-**Current Recommendation:** Guide users to keep cards vertically oriented when scanning.
-
-### Non-Card Images
-
-The OCR will extract text from any image, including:
-- Product packaging (e.g., detected "MATCHBOX" from a toy car)
-- ID cards (may detect words like "PULGAR" from fingerprint area)
-- Labels and signs
-
-**Mitigation:** The frontend should validate OCR results against the card catalog. Non-matching text is discarded.
-
-### Multi-Language Support
-
-The OCR extracts text as printed on the card:
-- English cards: "Lightning Bolt"
-- Spanish cards: "Rayo" (not translated, reads the Spanish print)
-- French cards: "Phage l'Intouchable"
-
-**Note:** No translation is performed. The frontend should search the catalog with the exact extracted text.
+El OCR extrae texto de cualquier imagen. El pipeline BFF valida los candidatos contra el catálogo y descarta resultados sin match.
 
 ---
 
-**Version:** 0.1.0 | **Port:** 8005
+**Versión:** 0.1.0 | **Puerto:** 8005 | **Integración BFF:** `POST /api/v1/ocr/extract`

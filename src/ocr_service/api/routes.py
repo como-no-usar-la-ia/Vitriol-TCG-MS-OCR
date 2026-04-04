@@ -88,7 +88,7 @@ async def extract_text(request: OCRRequest) -> OCRResponse:
     size_mb = len(image_bytes) / (1024 * 1024)
     if size_mb > settings.max_image_size_mb:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail=f"Image too large: {size_mb:.2f}MB (max: {settings.max_image_size_mb}MB)",
         )
 

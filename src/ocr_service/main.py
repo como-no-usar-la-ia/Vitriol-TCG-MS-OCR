@@ -25,7 +25,7 @@ configure_logging(
     service_name="ocr-service",
     environment=settings.environment,
     log_level=settings.log_level,
-    json_format=True,
+    json_format=(settings.log_format == "json"),
 )
 
 logger = get_logger(__name__)

@@ -172,109 +172,46 @@ class TestOCRExtractResponse:
             assert isinstance(candidate["confidence"], (int, float))
 
 
-class TestCleanTextLairenFixes:
-    """Tests for Lairen TCG OCR text post-processing fixes."""
+class TestImageSizeLimit:
+    """Tests for image size validation (413 Too Large)."""
 
-    @pytest.fixture
-    def processor(self):
-        """Create OCR processor instance."""
-        from ocr_service.core.processor import OCRProcessor
-        return OCRProcessor()
+    def test_extract_rejects_oversized_image(self, client):
+        """Imagen > max_image_size_mb retorna 413."""
+        # Crear una imagen de ~11MB (suficiente para exceder el límite default de 10MB)
+        large_data = b"x" * (11 * 1024 * 1024)
+        b64_data = base64.b64encode(large_data).decode("utf-8")
 
-    def test_clean_text_fixes_6_to_o_with_accent(self, processor):
-        """6 in vowel context should become ó (Lairen TCG fix)."""
-        # Spanish words where OCR misreads ó as 6
-        assert processor._clean_text("infecci6n") == "infección"
-        assert processor._clean_text("acci6n") == "acción"
-        assert processor._clean_text("reacci6n") == "reacción"
-        assert processor._clean_text("Infecci6n") == "Infección"  # Capital preserved
+        response = client.post(
+            "/ocr/extract",
+            json={"image": f"data:image/jpeg;base64,{b64_data}"}
+        )
 
-    def test_clean_text_preserves_6_in_other_contexts(self, processor):
-        """6 should NOT be replaced when not between vowels."""
-        # Numbers at word boundaries or not between vowels should stay
-        assert processor._clean_text("Card 6") == "Card 6"
-        assert processor._clean_text("6x damage") == "6x damage"
-        assert processor._clean_text("player 6life") == "player 6life"
-
-    def test_clean_text_fixes_ll_slash_stats(self, processor):
-        """l/l should become 1/1 (creature stats OCR fix)."""
-        assert "1/1" in processor._clean_text("criatura l/l")
-        assert "1/1" in processor._clean_text("l/l creature")
-        # Note: The function also does other transformations like 1→l for names
-        # So we check that 1/1 appears in the result
-
-    def test_normalize_collector_number_liren_format(self, processor):
-        """Collector numbers with l/L/I should be normalized to digits."""
-        # These are common Lairen OCR errors
-        assert processor._normalize_collector_number("l5") == "15"
-        assert processor._normalize_collector_number("l2l") == "121"
-        assert processor._normalize_collector_number("O5") == "5"  # O→0, stripped
-        assert processor._normalize_collector_number("I23") == "123"
+        assert response.status_code == 413
+        assert "too large" in response.json()["detail"].lower() or "Image too large" in response.json()["detail"]
 
 
-class TestLairenAutoDetection:
-    """Tests for automatic Lairen TCG detection from card content."""
+class TestGameParameter:
+    """Tests for the game parameter in OCR endpoint."""
 
-    @pytest.fixture
-    def processor(self):
-        """Create OCR processor instance."""
-        from ocr_service.core.processor import OCRProcessor
-        return OCRProcessor()
+    def test_extract_with_game_lairen(self, client, sample_image_base64):
+        """El parámetro game='lairen' es aceptado sin error."""
+        response = client.post(
+            "/ocr/extract",
+            json={"image": sample_image_base64, "region": "auto", "game": "lairen"}
+        )
 
-    def test_auto_detect_liren_from_trono_keyword(self, processor):
-        """Text containing 'Trono' should trigger Lairen mode."""
-        candidates = [
-            {"text": "Reina de la infección", "confidence": 0.9},
-            {"text": "Trono Compartido", "confidence": 0.8},
-            {"text": "l5/2l", "confidence": 0.7},
-        ]
-        result = processor._parse_set_info(candidates, game=None)
+        assert response.status_code == 200
 
-        # Should auto-detect Lairen and find set
-        assert result["set_code"] is not None
-        assert "tron" in result["set_code"].lower() or result["set_code"] == "Trono"
+        data = response.json()
+        assert "candidates" in data
 
-    def test_auto_detect_liren_from_pacto_keyword(self, processor):
-        """Text containing 'Pacto' should trigger Lairen mode."""
-        candidates = [
-            {"text": "Pacto S", "confidence": 0.9},
-            {"text": "l2/200", "confidence": 0.8},
-        ]
-        result = processor._parse_set_info(candidates, game=None)
+    def test_extract_with_game_mtg(self, client, sample_image_base64):
+        """El parámetro game='mtg' es aceptado sin error."""
+        response = client.post(
+            "/ocr/extract",
+            json={"image": sample_image_base64, "region": "auto", "game": "mtg"}
+        )
 
-        assert result["set_code"] is not None
-        assert "pacto" in result["set_code"].lower()
-
-    def test_no_auto_detect_for_mtg_cards(self, processor):
-        """MTG cards without Lairen keywords should not trigger Lairen mode."""
-        candidates = [
-            {"text": "Lightning Bolt", "confidence": 0.9},
-            {"text": "ONE 123", "confidence": 0.8},
-        ]
-        result = processor._parse_set_info(candidates, game=None)
-
-        # Should use MTG patterns instead
-        # (MTG detection is different from Lairen)
-        assert result["set_code"] == "ONE" or "ONE" in result["set_code_candidates"]
-
-    def test_liren_collector_number_both_parts_normalized(self, processor):
-        """Lairen collector numbers should normalize both parts of X/Y format."""
-        candidates = [
-            {"text": "Trono", "confidence": 0.9},
-            {"text": "l5/l2l", "confidence": 0.8},
-        ]
-        result = processor._parse_set_info(candidates, game=None)
-
-        # First number normalized: l5 → 15
-        assert result["collector_number"] == "15"
-
-    def test_explicit_game_parameter_overrides_auto_detect(self, processor):
-        """Explicit game='lairen' should work even without keywords."""
-        candidates = [
-            {"text": "Some Card Name", "confidence": 0.9},
-            {"text": "l5/l2l", "confidence": 0.8},
-        ]
-        result = processor._parse_set_info(candidates, game="lairen")
-
-        # Should still parse the collector number
-        assert result["collector_number"] == "15"
+        assert response.status_code == 200
+        data = response.json()
+        assert "candidates" in data

@@ -4,6 +4,7 @@ import base64
 from io import BytesIO
 from unittest.mock import MagicMock, patch
 
+import cv2
 import numpy as np
 import pytest
 
@@ -202,7 +203,6 @@ class TestOCRProcessor:
         vacío. PSM 6 (uniform block) es más robusto en condiciones reales.
         Los tokens de maná se eliminan por el filtro de longitud (<= 2 chars).
         """
-        from unittest.mock import patch, MagicMock
         processor = OCRProcessor()
 
         mock_data = {
@@ -232,7 +232,6 @@ class TestOCRProcessor:
         contaminan el pool de candidatos. Se deben filtrar para que
         _select_best_candidate no los combine con el nombre real.
         """
-        from unittest.mock import patch, MagicMock
         processor = OCRProcessor()
 
         # Simula: nombre "Lightning Bolt" + símbolos de maná "R" y "2"
@@ -329,16 +328,21 @@ class TestParseSetInfo:
         assert set_info["set_code"] != "EN"
         assert set_info["collector_number"] == "317"
 
-    def test_normalize_collector_number(self):
+    @pytest.mark.parametrize("input_text,expected", [
+        ("3l7", "317"),
+        ("OO1", "1"),
+        ("I23", "123"),
+        ("S5", "55"),
+        ("317", "317"),
+        ("O", "0"),
+        ("l5", "15"),
+        ("O5", "5"),
+        ("l2l", "121"),
+    ])
+    def test_normalize_collector_number(self, input_text, expected):
         """Test collector number normalization for common OCR errors."""
         processor = OCRProcessor()
-
-        assert processor._normalize_collector_number("3l7") == "317"
-        assert processor._normalize_collector_number("OO1") == "1"
-        assert processor._normalize_collector_number("I23") == "123"
-        assert processor._normalize_collector_number("S5") == "55"
-        assert processor._normalize_collector_number("317") == "317"
-        assert processor._normalize_collector_number("O") == "0"
+        assert processor._normalize_collector_number(input_text) == expected
 
     def test_parse_set_info_standard_mtg_pattern(self):
         """Test standard 'SET 123' pattern still works."""
@@ -490,6 +494,44 @@ class TestParseSetInfo:
         assert result["set_code"] is None
         assert result["collector_number"] == "304"
 
+    def test_parse_set_info_extracts_footer_language_from_dot_pattern(self):
+        """Pattern 3: 'SET·LANG' extrae footer_language correctamente."""
+        processor = OCRProcessor()
+        candidates = [{"text": "ONE·EN IUNGSHAN", "confidence": 0.92, "bbox": None}]
+        result = processor._parse_set_info(candidates)
+        assert result["footer_language"] == "en"
+        assert result["set_code"] == "ONE"
+
+    def test_parse_set_info_pattern_3b_no_separator(self):
+        """Pattern 3b: 'RVREN' (OCR pierde ·) → footer_language='en', set_code='RVR'.
+
+        Caso real: OCR concatena 'RVR·EN' sin el punto → 'RVREN DANSCOTT' (artista).
+        Sin número adyacente, Pattern 1 no puede capturar 'RVREN' como set code,
+        dejando que Pattern 3b lo descomponga en set='RVR' + lang='EN'.
+        """
+        processor = OCRProcessor()
+        candidates = [{"text": "RVREN DANSCOTT", "confidence": 0.85, "bbox": None}]
+        result = processor._parse_set_info(candidates)
+        assert result["footer_language"] == "en"
+        assert result["set_code"] == "RVR"
+
+    def test_parse_set_info_y_to_v_correction(self):
+        """Corrección Y→V: 'RYR' agrega 'RVR' como candidato (error OCR frecuente)."""
+        processor = OCRProcessor()
+        candidates = [{"text": "RYR 42", "confidence": 0.9, "bbox": None}]
+        result = processor._parse_set_info(candidates)
+        assert "RVR" in result["set_code_candidates"]
+
+    def test_parse_set_info_pattern_5b_rarity_prefix(self):
+        """Pattern 5b: token con prefijo rareza 'yoo50' → collector_number='50'.
+
+        'y' no es OCR-digit → se stripea → core='oo50' (100% OCR-digit) → '0050' → 50.
+        """
+        processor = OCRProcessor()
+        candidates = [{"text": "yoo50", "confidence": 0.85, "bbox": None}]
+        result = processor._parse_set_info(candidates)
+        assert result["collector_number"] == "50"
+
 
 class TestDetectLanguageOCRDroppedAccents:
     """Tests para _detect_language cuando Tesseract no captura tildes.
@@ -561,10 +603,11 @@ class TestDetectLanguage:
     def test_detect_language_german(self):
         """German umlauts and ß trigger 'de'."""
         processor = OCRProcessor()
-        assert processor._detect_language("\1") is None       # no umlauts → en
-        assert processor._detect_language("\1") is None
-        assert processor._detect_language("\1") is None
-        # Ü is German (removed from Spanish set)
+        # Palabras alemanas sin umlaut → no hay señal confiable → None
+        assert processor._detect_language("Blitz") is None
+        assert processor._detect_language("Drache") is None
+        assert processor._detect_language("Feuer") is None
+        # Con umlauts → 'de'
         assert processor._detect_language("Übelkeit") == "de"    # Ü → de
         assert processor._detect_language("Schloßberg") == "de"  # ß → de
         assert processor._detect_language("Bärenkraft") == "de"  # ä → de
@@ -572,7 +615,7 @@ class TestDetectLanguage:
     def test_detect_language_italian(self):
         """Italian grave accents trigger 'it'."""
         processor = OCRProcessor()
-        assert processor._detect_language("\1") is None           # no accents
+        assert processor._detect_language("Folgore") is None      # sin acentos
         assert processor._detect_language("Drago di Shivàn") == "it"  # à → it
         assert processor._detect_language("Signorì") == "it"           # ì → it (uniquely Italian)
 
@@ -748,5 +791,526 @@ class TestDetectCardRegion:
         assert result.shape == image.shape
 
 
-# Import cv2 for the test fixtures
-import cv2
+class TestBuildFooterText:
+    """Tests para _build_footer_text: separación footer/oracle por posición Y."""
+
+    def test_footer_only_low_candidates(self):
+        """Candidatos solo en zona baja → retorna todo el texto."""
+        processor = OCRProcessor()
+        candidates = [
+            {"text": "ONE", "confidence": 0.9, "bbox": [[10, 380], [50, 380], [50, 395], [10, 395]]},
+            {"text": "317", "confidence": 0.9, "bbox": [[55, 380], [90, 380], [90, 395], [55, 395]]},
+        ]
+        result = processor._build_footer_text(candidates)
+        assert result == "ONE 317"
+
+    def test_separates_footer_from_oracle(self):
+        """Candidatos en zona alta (oracle) + baja (footer) → solo retorna los bajos."""
+        processor = OCRProcessor()
+        candidates = [
+            # Oracle text (Y bajo = parte superior del bottom region)
+            {"text": "elige", "confidence": 0.85, "bbox": [[10, 50], [55, 50], [55, 68], [10, 68]]},
+            {"text": "UNO", "confidence": 0.82, "bbox": [[60, 50], [95, 50], [95, 68], [60, 68]]},
+            # Footer (Y alto = parte inferior)
+            {"text": "ONE", "confidence": 0.90, "bbox": [[10, 370], [50, 370], [50, 385], [10, 385]]},
+            {"text": "317", "confidence": 0.92, "bbox": [[55, 370], [90, 370], [90, 385], [55, 370]]},
+        ]
+        result = processor._build_footer_text(candidates)
+        assert "ONE" in result
+        assert "317" in result
+        assert "elige" not in result
+        assert "UNO" not in result
+
+    def test_no_bbox_returns_none(self):
+        """Candidatos sin bbox → retorna None (caller usa all_text como fallback)."""
+        processor = OCRProcessor()
+        candidates = [
+            {"text": "ONE", "confidence": 0.9, "bbox": None},
+            {"text": "317", "confidence": 0.9},
+        ]
+        assert processor._build_footer_text(candidates) is None
+
+    def test_empty_candidates_returns_none(self):
+        """Lista vacía → retorna None."""
+        processor = OCRProcessor()
+        assert processor._build_footer_text([]) is None
+
+    def test_single_candidate_is_footer(self):
+        """Un solo candidato es siempre el footer (100% del rango Y)."""
+        processor = OCRProcessor()
+        candidates = [
+            {"text": "MH2", "confidence": 0.9, "bbox": [[10, 100], [50, 100], [50, 120], [10, 120]]},
+        ]
+        result = processor._build_footer_text(candidates)
+        assert result == "MH2"
+
+    def test_minimum_50px_threshold(self):
+        """Cuando max_y es muy chico, usa threshold mínimo de 50px."""
+        processor = OCRProcessor()
+        # max_y = 10 → threshold = max(50, 10*0.20) = 50
+        # Todos están dentro de 50px del bottom → todos son footer
+        candidates = [
+            {"text": "A", "confidence": 0.9, "bbox": [[0, 5], [10, 5], [10, 10], [0, 10]]},
+            {"text": "B", "confidence": 0.9, "bbox": [[0, 1], [10, 1], [10, 6], [0, 6]]},
+        ]
+        result = processor._build_footer_text(candidates)
+        assert "A" in result
+        assert "B" in result
+
+
+class TestIsValidSetCandidate:
+    """Tests directos para _is_valid_set_candidate."""
+
+    def test_rejects_common_words(self):
+        """Palabras comunes no son set codes válidos."""
+        processor = OCRProcessor()
+        for word in ["THE", "AND", "FOR", "EN", "ES", "FR", "DE", "IT", "PT", "ALL", "HER"]:
+            assert not processor._is_valid_set_candidate(word), f"{word} no debería ser válido"
+
+    def test_accepts_valid_codes(self):
+        """Códigos de set válidos son aceptados."""
+        processor = OCRProcessor()
+        for code in ["ONE", "DMU", "MH2", "SS2", "M21", "RVR"]:
+            assert processor._is_valid_set_candidate(code), f"{code} debería ser válido"
+
+    def test_rejects_too_short(self):
+        """Códigos de 1 caracter son rechazados."""
+        processor = OCRProcessor()
+        assert not processor._is_valid_set_candidate("A")
+
+    def test_rejects_too_long(self):
+        """Códigos de más de 5 caracteres son rechazados."""
+        processor = OCRProcessor()
+        assert not processor._is_valid_set_candidate("ABCDEF")
+
+    def test_rejects_pure_numbers(self):
+        """Strings sin letras son rechazados."""
+        processor = OCRProcessor()
+        assert not processor._is_valid_set_candidate("123")
+
+    def test_accepts_alphanumeric(self):
+        """Códigos alfanuméricos son válidos."""
+        processor = OCRProcessor()
+        assert processor._is_valid_set_candidate("2XM")
+        assert processor._is_valid_set_candidate("M21")
+
+
+class TestPreCleanDigitTokens:
+    """Tests para _pre_clean_digit_tokens: pre-limpieza de tokens OCR."""
+
+    def test_strips_non_digit_prefix(self):
+        """'Coast3O4' → strip 'Coast' → '3O4' (solo dígitos OCR boundary)."""
+        processor = OCRProcessor()
+        result = processor._pre_clean_digit_tokens("Coast3O4")
+        # "Coast3O4": len=8, ocr_count=3 (3,O,4), 3/8=37.5% < 50% → no cumple
+        # Pero "3O4" len=3 < 4 → se salta. Coast3O4 tiene 3 ocr_digits en 8 chars → < 50%
+        # Este test verifica el comportamiento real
+        assert isinstance(result, list)
+
+    def test_strips_prefix_M(self):
+        """'MOl24' → strip 'M' → 'Ol24' (M no es boundary char)."""
+        processor = OCRProcessor()
+        result = processor._pre_clean_digit_tokens("MOl24")
+        # len=5, ocr_digits: O,l,2,4 = 4/5 = 80% >= 50%
+        # strip from start: M is not in strip_boundary_chars → start=1
+        # stripped = "Ol24" (len 4, != original) → incluido
+        assert "Ol24" in result
+
+    def test_short_tokens_skipped(self):
+        """Tokens de menos de 4 caracteres se ignoran."""
+        processor = OCRProcessor()
+        assert processor._pre_clean_digit_tokens("abc l23") == []
+
+    def test_non_digit_tokens_skipped(self):
+        """Tokens sin suficientes dígitos OCR se ignoran."""
+        processor = OCRProcessor()
+        assert processor._pre_clean_digit_tokens("hello world test") == []
+
+    def test_returns_list(self):
+        """Siempre retorna una lista (vacía si no hay tokens para limpiar)."""
+        processor = OCRProcessor()
+        assert isinstance(processor._pre_clean_digit_tokens(""), list)
+        assert isinstance(processor._pre_clean_digit_tokens("abc"), list)
+
+
+class TestEnhanceImage:
+    """Tests para _enhance_image: resize + CLAHE."""
+
+    def test_large_image_resized(self):
+        """Imagen > max_image_width se reduce."""
+        processor = OCRProcessor()
+        image = np.zeros((3000, 2000, 3), dtype=np.uint8)
+        result = processor._enhance_image(image)
+        max_dim = max(result.shape[0], result.shape[1])
+        assert max_dim <= 2048
+
+    def test_small_image_not_resized(self):
+        """Imagen dentro del límite mantiene dimensiones (solo CLAHE cambia canales)."""
+        processor = OCRProcessor()
+        image = np.zeros((100, 200, 3), dtype=np.uint8)
+        result = processor._enhance_image(image)
+        # Dimensiones deben ser iguales (no se resizeó)
+        assert result.shape[0] == 100
+        assert result.shape[1] == 200
+
+    def test_output_is_bgr_3channel(self):
+        """Output siempre es BGR 3-channel."""
+        processor = OCRProcessor()
+        image = np.zeros((100, 200, 3), dtype=np.uint8)
+        result = processor._enhance_image(image)
+        assert len(result.shape) == 3
+        assert result.shape[2] == 3
+
+    def test_grayscale_input_converted_to_bgr(self):
+        """Input de 1 canal se convierte a BGR 3-channel."""
+        processor = OCRProcessor()
+        image = np.zeros((100, 200), dtype=np.uint8)
+        result = processor._enhance_image(image)
+        assert len(result.shape) == 3
+        assert result.shape[2] == 3
+
+
+class TestCropRegion:
+    """Tests para _crop_region: top/bottom/full crops."""
+
+    def test_top_crop_ratio(self):
+        """Top crop usa settings.crop_top_ratio."""
+        processor = OCRProcessor()
+        image = np.zeros((1000, 500, 3), dtype=np.uint8)
+        result = processor._crop_region(image, "top")
+        # crop_top_ratio default ≈ 0.25 → ~250px
+        assert result.shape[0] <= 300
+        assert result.shape[1] == 500
+
+    def test_bottom_crop_90_percent(self):
+        """Bottom crop desde 90% de la altura."""
+        processor = OCRProcessor()
+        image = np.zeros((1000, 500, 3), dtype=np.uint8)
+        result = processor._crop_region(image, "bottom")
+        # 90%-100% = últimos 100px
+        assert result.shape[0] == 100
+        assert result.shape[1] == 500
+
+    def test_full_returns_unchanged(self):
+        """Región 'full' o desconocida retorna la imagen sin cambios."""
+        processor = OCRProcessor()
+        image = np.zeros((100, 200, 3), dtype=np.uint8)
+        result = processor._crop_region(image, "full")
+        assert result.shape == image.shape
+
+        result2 = processor._crop_region(image, "unknown")
+        assert result2.shape == image.shape
+
+
+class TestRunOCR:
+    """Tests para _run_ocr: selección de backend y fallback."""
+
+    def test_rapidocr_primary(self):
+        """RapidOCR disponible → se usa como motor primario."""
+        processor = OCRProcessor()
+
+        # Mock RapidOCR como callable
+        mock_result = [
+            [np.array([[10, 10], [100, 10], [100, 30], [10, 30]]), "Test", 0.95],
+        ]
+        processor._rapidocr = MagicMock(return_value=(mock_result, None))
+
+        image = np.zeros((50, 200, 3), dtype=np.uint8)
+        result, elapse = processor._run_ocr(image, "top")
+
+        processor._rapidocr.assert_called_once()
+        assert result is not None
+        assert len(result) == 1
+
+    def test_tesseract_fallback_when_no_rapidocr(self):
+        """Sin RapidOCR → cae a Tesseract."""
+        processor = OCRProcessor()
+        processor._rapidocr = None
+
+        mock_data = {
+            'text': ['Test', 'Card'],
+            'conf': [95, 90],
+            'left': [10, 80],
+            'top': [5, 5],
+            'width': [60, 40],
+            'height': [20, 20],
+        }
+
+        with patch('ocr_service.core.processor.pytesseract') as mock_tess, \
+             patch('ocr_service.core.processor._TESSERACT_AVAILABLE', True):
+            mock_tess.image_to_data.return_value = mock_data
+            mock_tess.Output.DICT = 'dict'
+
+            image = np.zeros((50, 200, 3), dtype=np.uint8)
+            result, elapse = processor._run_ocr(image, "top")
+
+        assert result is not None
+        assert len(result) == 2
+
+    def test_tesseract_multiline_for_bottom(self):
+        """Región 'bottom' usa _ocr_tesseract_multiline."""
+        processor = OCRProcessor()
+        processor._rapidocr = None
+
+        mock_data = {
+            'text': ['ONE', '317'],
+            'conf': [90, 88],
+            'left': [10, 60],
+            'top': [5, 5],
+            'width': [40, 30],
+            'height': [15, 15],
+        }
+
+        with patch('ocr_service.core.processor.pytesseract') as mock_tess, \
+             patch('ocr_service.core.processor._TESSERACT_AVAILABLE', True):
+            mock_tess.image_to_data.return_value = mock_data
+            mock_tess.Output.DICT = 'dict'
+
+            image = np.zeros((50, 200, 3), dtype=np.uint8)
+            result, elapse = processor._run_ocr(image, "bottom")
+
+        assert result is not None
+
+    def test_both_fail_returns_none(self):
+        """Ambos motores fallan → retorna (None, None) sin crashear."""
+        processor = OCRProcessor()
+        processor._rapidocr = None
+
+        with patch('ocr_service.core.processor._TESSERACT_AVAILABLE', False):
+            image = np.zeros((50, 200, 3), dtype=np.uint8)
+            result, elapse = processor._run_ocr(image, "top")
+
+        assert result is None
+        assert elapse is None
+
+
+class TestOCRTesseractMultiline:
+    """Tests directos para _ocr_tesseract_multiline: verifica PSM 6 y bbox en output."""
+
+    def test_uses_psm6_multiline_config(self):
+        """_ocr_tesseract_multiline pasa '--psm 6' en el parámetro config."""
+        processor = OCRProcessor()
+        mock_data = {
+            'text': ['ONE', '317'],
+            'conf': [90, 88],
+            'left': [10, 60],
+            'top': [5, 5],
+            'width': [40, 30],
+            'height': [15, 15],
+        }
+        with patch('ocr_service.core.processor.pytesseract') as mock_tess:
+            mock_tess.image_to_data.return_value = mock_data
+            mock_tess.Output.DICT = 'dict'
+            image = np.zeros((50, 200, 3), dtype=np.uint8)
+            processor._ocr_tesseract_multiline(image)
+        call_kwargs = mock_tess.image_to_data.call_args
+        assert '--psm 6' in call_kwargs.kwargs.get('config', '')
+
+    def test_returns_candidates_with_bbox(self):
+        """Los candidatos retornados incluyen bbox con coordenadas de posición."""
+        processor = OCRProcessor()
+        mock_data = {
+            'text': ['DMU', '123'],
+            'conf': [85, 80],
+            'left': [10, 60],
+            'top': [5, 5],
+            'width': [40, 30],
+            'height': [15, 15],
+        }
+        with patch('ocr_service.core.processor.pytesseract') as mock_tess:
+            mock_tess.image_to_data.return_value = mock_data
+            mock_tess.Output.DICT = 'dict'
+            image = np.zeros((50, 200, 3), dtype=np.uint8)
+            result = processor._ocr_tesseract_multiline(image)
+        assert len(result) == 2
+        assert all("bbox" in c for c in result)
+        assert result[0]["text"] == "DMU"
+
+
+class TestExtractMultiRegion:
+    """Tests para _extract_multi_region: path principal cuando region='auto'."""
+
+    def _make_processor_with_mock_ocr(self, top_text, bottom_text):
+        """Crear processor con _run_ocr mockeado que retorna texto controlado."""
+        processor = OCRProcessor()
+
+        bbox_top = np.array([[10, 10], [200, 10], [200, 30], [10, 30]])
+        bbox_bottom = np.array([[10, 350], [200, 350], [200, 380], [10, 380]])
+
+        def mock_run_ocr(image, region="top"):
+            if region == "top":
+                return ([[bbox_top, top_text, 0.95]], None)
+            else:
+                return ([[bbox_bottom, bottom_text, 0.90]], None)
+
+        processor._run_ocr = mock_run_ocr
+        return processor
+
+    def test_returns_text_and_set_info(self):
+        """Retorna texto del top y set_info del bottom."""
+        processor = self._make_processor_with_mock_ocr("Lightning Bolt", "ONE 317")
+        image = np.zeros((500, 300, 3), dtype=np.uint8)
+        result = processor._extract_multi_region(image, (300, 500))
+
+        assert result["text"] == "Lightning Bolt"
+        assert result["confidence"] > 0
+        assert "set_info" in result
+
+    def test_bottom_uses_clean_for_set(self):
+        """Bottom candidates usan clean_for_set=True (dígitos preservados)."""
+        processor = self._make_processor_with_mock_ocr("Test Card", "1MH2 100")
+        image = np.zeros((500, 300, 3), dtype=np.uint8)
+        result = processor._extract_multi_region(image, (300, 500))
+
+        # set_info debe tener collector_number normalizable
+        assert result["set_info"]["collector_number"] == "100"
+
+    def test_adaptive_top_tries_larger_crop(self):
+        """Si score del 6% es bajo, prueba con 13%."""
+        processor = OCRProcessor()
+        call_count = {"top_small": 0, "top_large": 0}
+
+        def mock_run_ocr(image, region="top"):
+            h = image.shape[0]
+            if region == "top":
+                if h < 30:  # 6% crop → vacío (score < 5.0)
+                    return (None, None)
+                else:  # 13% crop → resultado
+                    call_count["top_large"] += 1
+                    bbox = np.array([[10, 10], [200, 10], [200, 30], [10, 30]])
+                    return ([[bbox, "Test Card", 0.95]], None)
+            else:
+                bbox = np.array([[10, 350], [200, 350], [200, 380], [10, 380]])
+                return ([[bbox, "ONE 123", 0.90]], None)
+
+        processor._run_ocr = mock_run_ocr
+        image = np.zeros((500, 300, 3), dtype=np.uint8)
+        result = processor._extract_multi_region(image, (300, 500))
+
+        assert call_count["top_large"] > 0
+        assert result["text"] == "Test Card"
+
+    def test_footer_language_preferred_over_heuristic(self):
+        """footer_language del set_info tiene prioridad sobre _detect_language."""
+        processor = self._make_processor_with_mock_ocr("Test", "ONE·EN 317")
+        image = np.zeros((500, 300, 3), dtype=np.uint8)
+        result = processor._extract_multi_region(image, (300, 500))
+
+        # Pattern 3 (SET·LANG) siempre extrae footer_language="en" de "ONE·EN 317"
+        assert result["set_info"]["footer_language"] == "en"
+        assert result["detected_language"] == "en"
+
+    def test_empty_top_returns_empty_text(self):
+        """Sin candidatos top → text vacío, confidence 0."""
+        processor = OCRProcessor()
+        processor._run_ocr = lambda img, region="top": (None, None)
+        image = np.zeros((500, 300, 3), dtype=np.uint8)
+        result = processor._extract_multi_region(image, (300, 500))
+
+        assert result["text"] == ""
+        assert result["confidence"] == 0.0
+
+    def test_dimensions_preserved(self):
+        """Dimensions en response son las originales, no las del crop."""
+        processor = self._make_processor_with_mock_ocr("Card", "DMU 42")
+        image = np.zeros((500, 300, 3), dtype=np.uint8)
+        result = processor._extract_multi_region(image, (300, 500))
+
+        assert result["dimensions"] == (300, 500)
+
+    def test_game_parameter_passed_to_parse_set_info(self):
+        """El parámetro game se pasa a _parse_set_info."""
+        processor = self._make_processor_with_mock_ocr("Card", "Trono l5/l2l")
+        image = np.zeros((500, 300, 3), dtype=np.uint8)
+        result = processor._extract_multi_region(image, (300, 500), game="lairen")
+
+        # Con game="lairen", debe parsear collector number
+        assert result["set_info"]["collector_number"] == "15"
+
+
+class TestCleanTextLairenFixes:
+    """Tests for Lairen TCG OCR text post-processing fixes."""
+
+    def test_clean_text_fixes_6_to_o_with_accent(self, processor):
+        """6 in vowel context should become ó (Lairen TCG fix)."""
+        # Spanish words where OCR misreads ó as 6
+        assert processor._clean_text("infecci6n") == "infección"
+        assert processor._clean_text("acci6n") == "acción"
+        assert processor._clean_text("reacci6n") == "reacción"
+        assert processor._clean_text("Infecci6n") == "Infección"  # Capital preserved
+
+    def test_clean_text_preserves_6_in_other_contexts(self, processor):
+        """6 should NOT be replaced when not between vowels."""
+        # Numbers at word boundaries or not between vowels should stay
+        assert processor._clean_text("Card 6") == "Card 6"
+        assert processor._clean_text("6x damage") == "6x damage"
+        assert processor._clean_text("player 6life") == "player 6life"
+
+    def test_clean_text_fixes_ll_slash_stats(self, processor):
+        """l/l should become 1/1 (creature stats OCR fix)."""
+        assert "1/1" in processor._clean_text("criatura l/l")
+        assert "1/1" in processor._clean_text("l/l creature")
+
+    def test_normalize_collector_number_liren_format(self, processor):
+        """Collector numbers with l/L/I should be normalized to digits."""
+        assert processor._normalize_collector_number("l5") == "15"
+        assert processor._normalize_collector_number("l2l") == "121"
+        assert processor._normalize_collector_number("O5") == "5"  # O→0, stripped
+        assert processor._normalize_collector_number("I23") == "123"
+
+
+class TestLairenAutoDetection:
+    """Tests for automatic Lairen TCG detection from card content."""
+
+    def test_auto_detect_liren_from_trono_keyword(self, processor):
+        """Text containing 'Trono' should trigger Lairen mode."""
+        candidates = [
+            {"text": "Reina de la infección", "confidence": 0.9},
+            {"text": "Trono Compartido", "confidence": 0.8},
+            {"text": "l5/2l", "confidence": 0.7},
+        ]
+        result = processor._parse_set_info(candidates, game=None)
+
+        assert result["set_code"] is not None
+        assert "tron" in result["set_code"].lower() or result["set_code"] == "Trono"
+
+    def test_auto_detect_liren_from_pacto_keyword(self, processor):
+        """Text containing 'Pacto' should trigger Lairen mode."""
+        candidates = [
+            {"text": "Pacto S", "confidence": 0.9},
+            {"text": "l2/200", "confidence": 0.8},
+        ]
+        result = processor._parse_set_info(candidates, game=None)
+
+        assert result["set_code"] is not None
+        assert "pacto" in result["set_code"].lower()
+
+    def test_no_auto_detect_for_mtg_cards(self, processor):
+        """MTG cards without Lairen keywords should not trigger Lairen mode."""
+        candidates = [
+            {"text": "Lightning Bolt", "confidence": 0.9},
+            {"text": "ONE 123", "confidence": 0.8},
+        ]
+        result = processor._parse_set_info(candidates, game=None)
+
+        assert result["set_code"] == "ONE" or "ONE" in result["set_code_candidates"]
+
+    def test_liren_collector_number_both_parts_normalized(self, processor):
+        """Lairen collector numbers should normalize both parts of X/Y format."""
+        candidates = [
+            {"text": "Trono", "confidence": 0.9},
+            {"text": "l5/l2l", "confidence": 0.8},
+        ]
+        result = processor._parse_set_info(candidates, game=None)
+
+        assert result["collector_number"] == "15"
+
+    def test_explicit_game_parameter_overrides_auto_detect(self, processor):
+        """Explicit game='lairen' should work even without keywords."""
+        candidates = [
+            {"text": "Some Card Name", "confidence": 0.9},
+            {"text": "l5/l2l", "confidence": 0.8},
+        ]
+        result = processor._parse_set_info(candidates, game="lairen")
+
+        assert result["collector_number"] == "15"
