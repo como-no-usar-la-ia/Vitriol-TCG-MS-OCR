@@ -76,14 +76,6 @@ class OCRResponse(BaseModel):
     )
 
 
-class OCRErrorResponse(BaseModel):
-    """Error response schema."""
-
-    error: str = Field(..., description="Error type")
-    message: str = Field(..., description="Error message")
-    detail: str | None = Field(None, description="Additional details")
-
-
 class HealthResponse(BaseModel):
     """Health check response."""
 

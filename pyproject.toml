@@ -52,7 +52,7 @@ ocr-service = "ocr_service.main:cli"
 where = ["src"]
 
 [tool.pytest.ini_options]
-asyncio_mode = "auto"
+asyncio_mode = "strict"
 testpaths = ["tests"]
 python_files = "test_*.py"
 python_classes = "Test*"

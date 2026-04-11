@@ -1,13 +1,13 @@
 """HTTP API routes for OCR Service."""
 
-import logging
 import time
 from datetime import datetime, timezone
 
-logger = logging.getLogger(__name__)
-
 from fastapi import APIRouter, HTTPException, status
 
+from mtcg_common.logging import get_logger
+
+from ocr_service import __version__
 from ocr_service.api.schemas import (
     HealthResponse,
     OCRRegion,
@@ -18,6 +18,8 @@ from ocr_service.api.schemas import (
 )
 from ocr_service.config import get_settings
 from ocr_service.core.processor import get_ocr_processor
+
+logger = get_logger(__name__)
 
 router = APIRouter(prefix="/ocr", tags=["OCR"])
 health_router = APIRouter(tags=["Health"])
@@ -78,10 +80,10 @@ async def extract_text(request: OCRRequest) -> OCRResponse:
     # Decode base64
     try:
         image_bytes = base64.b64decode(base64_data)
-    except Exception as e:
+    except Exception:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid base64 data: {str(e)}",
+            detail="Invalid base64 data",
         )
 
     # Check size
@@ -114,10 +116,11 @@ async def extract_text(request: OCRRequest) -> OCRResponse:
             region=request.region.value,
             game=request.game,
         )
-    except Exception as e:
+    except Exception:
+        logger.exception("OCR processing failed")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"OCR processing error: {str(e)}",
+            detail="OCR processing failed",
         )
 
     # Calculate processing time
@@ -166,6 +169,6 @@ async def health_check() -> HealthResponse:
     return HealthResponse(
         status="healthy",
         service="ocr-service",
-        version="0.1.0",
+        version=__version__,
         timestamp=datetime.now(timezone.utc).isoformat(),
     )

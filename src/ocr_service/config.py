@@ -2,24 +2,25 @@
 
 from functools import lru_cache
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from mtcg_common.config import BaseServiceSettings
+from pydantic import Field
+from pydantic_settings import SettingsConfigDict
 
 
-class Settings(BaseSettings):
+class Settings(BaseServiceSettings):
     """OCR Service configuration."""
 
     model_config = SettingsConfigDict(
         env_file=".env",
-        env_file_encoding="utf-8",
         env_prefix="OCR_",
         extra="ignore",
     )
 
-    # API settings
-    api_host: str = "0.0.0.0"
-    api_port: int = 8005
+    # API overrides — BaseServiceSettings defaults to port 8000
+    api_port: int = Field(default=8005, description="OCR API port")
+
+    # Service-specific settings
     api_workers: int = 1
-    log_level: str = "INFO"
     log_format: str = "json"
     environment: str = "development"
 
@@ -28,11 +29,9 @@ class Settings(BaseSettings):
     max_image_width: int = 2048
     max_image_height: int = 2048
     default_region: str = "auto"  # top, bottom, full, auto
-    ocr_timeout_seconds: float = 30.0
 
     # Preprocessing settings
     crop_top_ratio: float = 0.25  # Crop top 25% for card name
-    crop_bottom_start: float = 0.80  # Crop bottom 20% for set info
     min_confidence: float = 0.3  # Minimum confidence to return text
 
     # Debug: guardar imágenes recibidas para construir dataset de tests

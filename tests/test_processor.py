@@ -642,9 +642,9 @@ class TestDetectLanguage:
         assert processor._detect_language("Молния") == "ru"
 
     def test_detect_language_empty_string(self):
-        """Empty text returns 'en' without error."""
+        """Empty text returns None (no signal to detect language)."""
         processor = OCRProcessor()
-        assert processor._detect_language("") == "en"
+        assert processor._detect_language("") is None
 
 
 class TestParseSetInfoSpanishFalsePositives:
@@ -1048,7 +1048,7 @@ class TestRunOCR:
         assert len(result) == 2
 
     def test_tesseract_multiline_for_bottom(self):
-        """Región 'bottom' usa _ocr_tesseract_multiline."""
+        """Región 'bottom' usa _ocr_tesseract con filter_short_tokens=False."""
         processor = OCRProcessor()
         processor._rapidocr = None
 
@@ -1085,10 +1085,10 @@ class TestRunOCR:
 
 
 class TestOCRTesseractMultiline:
-    """Tests directos para _ocr_tesseract_multiline: verifica PSM 6 y bbox en output."""
+    """Tests directos para _ocr_tesseract con filter_short_tokens=False: verifica PSM 6 y bbox en output."""
 
     def test_uses_psm6_multiline_config(self):
-        """_ocr_tesseract_multiline pasa '--psm 6' en el parámetro config."""
+        """_ocr_tesseract(filter_short_tokens=False) pasa '--psm 6' en el parámetro config."""
         processor = OCRProcessor()
         mock_data = {
             'text': ['ONE', '317'],
@@ -1102,7 +1102,7 @@ class TestOCRTesseractMultiline:
             mock_tess.image_to_data.return_value = mock_data
             mock_tess.Output.DICT = 'dict'
             image = np.zeros((50, 200, 3), dtype=np.uint8)
-            processor._ocr_tesseract_multiline(image)
+            processor._ocr_tesseract(image, filter_short_tokens=False)
         call_kwargs = mock_tess.image_to_data.call_args
         assert '--psm 6' in call_kwargs.kwargs.get('config', '')
 
@@ -1121,7 +1121,7 @@ class TestOCRTesseractMultiline:
             mock_tess.image_to_data.return_value = mock_data
             mock_tess.Output.DICT = 'dict'
             image = np.zeros((50, 200, 3), dtype=np.uint8)
-            result = processor._ocr_tesseract_multiline(image)
+            result = processor._ocr_tesseract(image, filter_short_tokens=False)
         assert len(result) == 2
         assert all("bbox" in c for c in result)
         assert result[0]["text"] == "DMU"

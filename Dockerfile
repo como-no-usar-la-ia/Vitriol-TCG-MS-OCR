@@ -2,6 +2,9 @@
 # Tesseract (primario, rápido en CPU) + RapidOCR (fallback, mejor con fuentes fantasy)
 FROM python:3.11-slim
 
+# Defaults: docker-compose (context: project root). CI: --build-arg SVC=.
+ARG SVC=microservices/ocr
+
 WORKDIR /app
 
 # Instalar Tesseract OCR + packs de idioma + dependencias OpenCV
@@ -18,27 +21,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy service source
-COPY microservices/ocr/src/ocr_service /app/ocr_service/
+# Copiar pyproject.toml primero (cache de deps)
+COPY ${SVC}/pyproject.toml /app/
 
-# Install dependencies
-RUN pip install --no-cache-dir \
-    fastapi>=0.104.0 \
-    pydantic>=2.0 \
-    pydantic-settings>=2.0 \
-    click>=8.0 \
-    uvicorn[standard]>=0.24.0 \
-    structlog>=24.1.0 \
-    python-multipart>=0.0.6 \
-    prometheus-client>=0.21.0 \
-    pytesseract>=0.3.10 \
-    rapidocr-onnxruntime>=1.3.0 \
-    opencv-python-headless>=4.8.0 \
-    pillow>=10.0.0 \
-    numpy>=1.24.0
+# Copiar packages compartidos necesarios
+COPY packages/mtcg-common /app/packages/mtcg-common/
+
+# Copiar código fuente del servicio
+COPY ${SVC}/src /app/src/
+
+# Instalar desde pyproject.toml (fuente única de verdad para deps)
+RUN pip install --no-cache-dir -e /app/packages/mtcg-common \
+    && pip install --no-cache-dir -e .
 
 # Set PYTHONPATH
-ENV PYTHONPATH=/app
+ENV PYTHONPATH=/app/src
 
 # Create non-root user
 RUN useradd -m -u 1000 ocr && \
@@ -50,5 +47,5 @@ USER ocr
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8005/health')"
 
-# Default command
-CMD ["python", "-m", "ocr_service.main", "serve"]
+# Default command (usa el entry point definido en pyproject.toml)
+CMD ["ocr-service", "serve"]

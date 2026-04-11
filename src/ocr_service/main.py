@@ -3,7 +3,6 @@
 import signal
 import sys
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
 
 import click
 import uvicorn
@@ -16,7 +15,8 @@ from mtcg_common.metrics import (
     init_metrics,
     metrics_endpoint,
 )
-from ocr_service.api.routes import router, health_router
+from ocr_service import __version__
+from ocr_service.api.routes import health_router, router
 from ocr_service.config import get_settings
 
 settings = get_settings()
@@ -38,7 +38,7 @@ async def lifespan(app: FastAPI):
     # Initialize metrics
     init_metrics(
         service_name="ocr-service",
-        service_version="0.1.0",
+        service_version=__version__,
         environment=settings.environment,
     )
 
@@ -61,18 +61,19 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="OCR Service",
     description="Card image text extraction service for Multi-TCG",
-    version="0.1.0",
+    version=__version__,
     lifespan=lifespan,
 )
 
 # Prometheus metrics middleware (must be first to track all requests)
 app.add_middleware(PrometheusASGIMiddleware, app_name="ocr-service")
 
-# CORS middleware
+# CORS middleware — allow_origins=["*"] con credentials=True es un misconfiguration.
+# Para un microservicio interno, basta con permitir todo sin credentials.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -80,17 +81,6 @@ app.add_middleware(
 # Include routes
 app.include_router(router)
 app.include_router(health_router)
-
-
-@app.get("/health")
-async def health_check():
-    """Health check endpoint with detailed status."""
-    return {
-        "status": "healthy",
-        "service": "ocr-service",
-        "version": "0.1.0",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-    }
 
 
 @app.get("/metrics")
@@ -101,7 +91,7 @@ async def metrics():
 
 # CLI
 @click.group()
-@click.version_option(version="0.1.0")
+@click.version_option(version=__version__)
 def cli() -> None:
     """OCR Service CLI."""
     pass
@@ -137,7 +127,7 @@ def serve(host: str | None, port: int | None) -> None:
 @cli.command()
 def health() -> None:
     """Check service health (__REDACTADO_PASSWORDS__ check)."""
-    click.echo("OCR Service v0.1.0")
+    click.echo(f"OCR Service v{__version__}")
     click.echo(f"Port: {settings.api_port}")
     click.echo(f"Environment: {settings.environment}")
     click.echo("Status: OK")

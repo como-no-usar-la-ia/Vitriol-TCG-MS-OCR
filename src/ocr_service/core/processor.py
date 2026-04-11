@@ -2,7 +2,6 @@
 
 import asyncio
 import difflib
-import logging
 import re
 import shutil
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +11,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from mtcg_common.logging import get_logger
 from ocr_service.config import get_settings
 
 # Tesseract: motor primario (rápido en CPU)
@@ -35,11 +35,41 @@ except ImportError:
 if not _TESSERACT_AVAILABLE and not _RAPIDOCR_AVAILABLE:
     raise ImportError("Se necesita al menos un motor OCR: tesseract-ocr o rapidocr-onnxruntime")
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 settings = get_settings()
 
 # Thread pool para procesamiento OCR CPU-bound
 _executor = ThreadPoolExecutor(max_workers=4)
+
+# --- Constantes de preprocessing ---
+# Detección de bordes (Canny)
+_CANNY_LOW_THRESHOLD = 50
+_CANNY_HIGH_THRESHOLD = 150
+_DILATE_KERNEL_SIZE = (3, 3)
+_CONTOUR_APPROX_EPSILON = 0.02
+_CARD_ASPECT_MIN = 0.5
+_CARD_ASPECT_MAX = 0.95
+_CARD_MIN_AREA_RATIO = 0.80
+
+# CLAHE
+_CLAHE_CLIP_LIMIT = 2.0
+_CLAHE_TILE_SIZE = (8, 8)
+
+# Crops adaptativos (multi-region)
+_TOP_CROP_SMALL_RATIO = 0.06
+_TOP_CROP_LARGE_RATIO = 0.13
+_BOTTOM_CROP_START_RATIO = 0.85
+
+# Unsharp mask para bottom region
+_UNSHARP_SIGMA = 2.0
+_UNSHARP_ALPHA = 1.5
+_UNSHARP_BETA = -0.5
+
+# Score threshold para adaptive top OCR
+_ADAPTIVE_TOP_SCORE_THRESHOLD = 5.0
+
+# Normalización de posición (asunción max height)
+_MAX_POSITION_HEIGHT = 1000
 
 # Correcciones comunes de caracteres OCR para collector numbers
 _OCR_DIGIT_CORRECTIONS = {
@@ -142,17 +172,21 @@ class OCRProcessor:
             # Verificar que Tesseract responde
             try:
                 pytesseract.get_tesseract_version()
-            except Exception:
+            except (RuntimeError, OSError):
                 logger.warning("Tesseract binary check failed")
         self._initialized = True
 
-    def _ocr_tesseract(self, image: np.ndarray) -> list[dict[str, Any]]:
+    def _ocr_tesseract(self, image: np.ndarray, *, filter_short_tokens: bool = True) -> list[dict[str, Any]]:
         """Ejecutar OCR con Tesseract. Retorna lista de candidatos.
 
         PSM 6 (uniform block of text) funciona mejor que PSM 7 para imágenes
         reales de cartas: el ángulo de la cámara y el ruido del borde confunden
         PSM 7 (single line), que retorna vacío frecuentemente.
-        Los tokens de maná ({W}, {2}, etc.) se filtran por longitud más abajo.
+
+        Args:
+            image: Imagen a procesar (BGR o grayscale).
+            filter_short_tokens: Si True, filtra tokens <= 2 chars (símbolos de maná/noise).
+                                 En False para set info (donde "EN", "ES" son válidos).
         """
         if len(image.shape) == 3:
             gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
@@ -176,7 +210,8 @@ class OCRProcessor:
 
             # Filtrar tokens cortos: son símbolos de maná u OCR noise.
             # Ningún nombre de carta MTG tiene 1-2 caracteres.
-            if len(text) <= 2:
+            # Para set info (filter_short_tokens=False), se conservan ("EN", "ES").
+            if filter_short_tokens and len(text) <= 2:
                 continue
 
             # Convertir confianza de 0-100 a 0-1
@@ -197,36 +232,6 @@ class OCRProcessor:
 
         return candidates
 
-    def _ocr_tesseract_multiline(self, image: np.ndarray) -> list[dict[str, Any]]:
-        """Ejecutar OCR con Tesseract en modo multi-línea (para set info)."""
-        if len(image.shape) == 3:
-            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        else:
-            gray = image
-
-        data = pytesseract.image_to_data(
-            gray,
-            output_type=pytesseract.Output.DICT,
-            config="--psm 6 --oem 3",  # PSM 6: uniform block of text
-        )
-
-        candidates = []
-        n_boxes = len(data['text'])
-        for i in range(n_boxes):
-            text = data['text'][i].strip()
-            conf = int(data['conf'][i])
-            if not text or conf < 0:
-                continue
-            confidence = conf / 100.0
-            if confidence < settings.min_confidence:
-                continue
-
-            x, y, w, h = data['left'][i], data['top'][i], data['width'][i], data['height'][i]
-            bbox = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
-            candidates.append({"text": text, "confidence": confidence, "bbox": bbox})
-
-        return candidates
-
     def _run_ocr(self, image: np.ndarray, region: str = "top") -> tuple[list | None, Any]:
         """Ejecutar OCR con RapidOCR (motor principal).
 
@@ -240,17 +245,15 @@ class OCRProcessor:
         # Fallback a Tesseract si RapidOCR no está disponible en el entorno
         if _TESSERACT_AVAILABLE:
             try:
-                if region == "top":
-                    raw_candidates = self._ocr_tesseract(image)
-                else:
-                    raw_candidates = self._ocr_tesseract_multiline(image)
+                filter_short = region == "top"
+                raw_candidates = self._ocr_tesseract(image, filter_short_tokens=filter_short)
                 if raw_candidates:
                     result = []
                     for c in raw_candidates:
                         bbox_array = np.array(c["bbox"], dtype=np.float32)
                         result.append([bbox_array, c["text"], c["confidence"]])
                     return result, None
-            except Exception:
+            except (RuntimeError, ValueError, OSError):
                 logger.warning("Tesseract fallback failed", exc_info=True)
 
         return None, None
@@ -278,7 +281,7 @@ class OCRProcessor:
 
         """
         # Run CPU-bound processing in thread pool
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             _executor,
             self._extract_text_sync,
@@ -358,9 +361,9 @@ class OCRProcessor:
 
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-        edges = cv2.Canny(blurred, 50, 150)
+        edges = cv2.Canny(blurred, _CANNY_LOW_THRESHOLD, _CANNY_HIGH_THRESHOLD)
 
-        kernel = np.ones((3, 3), np.uint8)
+        kernel = np.ones(_DILATE_KERNEL_SIZE, np.uint8)
         edges = cv2.dilate(edges, kernel, iterations=1)
 
         contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -373,7 +376,7 @@ class OCRProcessor:
                 continue
             if area > max_area:
                 peri = cv2.arcLength(contour, True)
-                approx = cv2.approxPolyDP(contour, 0.02 * peri, True)
+                approx = cv2.approxPolyDP(contour, _CONTOUR_APPROX_EPSILON * peri, True)
                 if 4 <= len(approx) <= 6:
                     max_area = area
                     best_contour = approx
@@ -382,7 +385,7 @@ class OCRProcessor:
             x, y, w, h = cv2.boundingRect(best_contour)
             aspect = w / h if h > 0 else 0
             contour_area = w * h
-            if 0.5 <= aspect <= 0.95 and contour_area >= image_area * 0.80:
+            if _CARD_ASPECT_MIN <= aspect <= _CARD_ASPECT_MAX and contour_area >= image_area * _CARD_MIN_AREA_RATIO:
                 logger.debug("Card detected: %dx%d at (%d,%d), aspect=%.2f", w, h, x, y, aspect)
                 return image[y:y+h, x:x+w]
 
@@ -408,7 +411,7 @@ class OCRProcessor:
         else:
             gray = image
 
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        clahe = cv2.createCLAHE(clipLimit=_CLAHE_CLIP_LIMIT, tileGridSize=_CLAHE_TILE_SIZE)
         enhanced = clahe.apply(gray)
 
         return cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)
@@ -445,23 +448,23 @@ class OCRProcessor:
         enhanced = self._enhance_image(image)
         h = enhanced.shape[0]
 
-        # Top: crops adaptivos (6% y 13%) para manejar variaciones de posición
+        # Top: crops adaptivos para manejar variaciones de posición
         # de la barra de nombre en el frame de la cámara.
-        top_small = enhanced[:int(h * 0.06), :]   # nombre pegado al borde superior
-        top_large = enhanced[:int(h * 0.13), :]   # nombre con más margen superior
+        top_small = enhanced[:int(h * _TOP_CROP_SMALL_RATIO), :]   # nombre pegado al borde superior
+        top_large = enhanced[:int(h * _TOP_CROP_LARGE_RATIO), :]   # nombre con más margen superior
 
         # Bottom: últimos 15% + upscale 2x + unsharp mask.
         # 15% en lugar de 10% da margen cuando la carta no llena el 90% del frame.
         # El texto de reglas termina ~86%, P/T ~92%, footer ~92-97%, borde ~97-100%.
-        bottom_region = enhanced[int(h * 0.85):, :]
+        bottom_region = enhanced[int(h * _BOTTOM_CROP_START_RATIO):, :]
         bottom_up = cv2.resize(
             bottom_region,
             (bottom_region.shape[1] * 2, bottom_region.shape[0] * 2),
             interpolation=cv2.INTER_LANCZOS4,
         )
         # Unsharp mask: mejora legibilidad del texto pequeño del footer
-        blur = cv2.GaussianBlur(bottom_up, (0, 0), 2.0)
-        bottom_up = cv2.addWeighted(bottom_up, 1.5, blur, -0.5, 0)
+        blur = cv2.GaussianBlur(bottom_up, (0, 0), _UNSHARP_SIGMA)
+        bottom_up = cv2.addWeighted(bottom_up, _UNSHARP_ALPHA, blur, _UNSHARP_BETA, 0)
         logger.debug(
             "Top crops: 6%%=%dx%d, 13%%=%dx%d | Bottom: %dx%d (15%%, upscaled 2x+unsharp)",
             top_small.shape[1], top_small.shape[0],
@@ -470,17 +473,16 @@ class OCRProcessor:
         )
 
         # Ejecutar top-6% y bottom en paralelo (caso común: nombre al borde)
-        with ThreadPoolExecutor(max_workers=2) as region_pool:
-            top_future = region_pool.submit(self._run_ocr, top_small, "top")
-            bottom_future = region_pool.submit(self._run_ocr, bottom_up, "bottom")
-            top_result_small, _ = top_future.result()
-            bottom_result, _ = bottom_future.result()
+        top_future = _executor.submit(self._run_ocr, top_small, "top")
+        bottom_future = _executor.submit(self._run_ocr, bottom_up, "bottom")
+        top_result_small, _ = top_future.result()
+        bottom_result, _ = bottom_future.result()
 
         top_small_cands = self._parse_ocr_result(top_result_small)
         score_small = sum(len(c["text"]) * c["confidence"] for c in top_small_cands)
 
-        # Si el crop 6% no dio resultado confiable, probar con 13%
-        if score_small < 5.0:
+        # Si el crop pequeño no dio resultado confiable, probar con crop grande
+        if score_small < _ADAPTIVE_TOP_SCORE_THRESHOLD:
             top_result_large, _ = self._run_ocr(top_large, "top")
             top_large_cands = self._parse_ocr_result(top_result_large)
             score_large = sum(len(c["text"]) * c["confidence"] for c in top_large_cands)
@@ -1126,7 +1128,7 @@ class OCRProcessor:
                 y_coords = [pt[1] for pt in c["bbox"]]
                 avg_y = sum(y_coords) / len(y_coords)
                 # Normalize (smaller y = higher score)
-                position_score = 1.0 - (avg_y / 1000)  # Assume max 1000px height
+                position_score = 1.0 - (avg_y / _MAX_POSITION_HEIGHT)
                 score += position_score * 0.2
 
             logger.debug("  -> final score: %.3f", score)
@@ -1159,7 +1161,7 @@ class OCRProcessor:
             texto ASCII puro) — el BFF usará búsqueda multi-idioma en ese caso.
         """
         if not text:
-            return "en"
+            return None
 
         # Fast heuristic: check for non-Latin scripts first
         if any('\u3000' <= c <= '\u9fff' for c in text):
