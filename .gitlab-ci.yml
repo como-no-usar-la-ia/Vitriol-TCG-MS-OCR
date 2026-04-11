@@ -1,0 +1,23 @@
+variables:
+  SERVICE_NAME: ocr
+  SERVICE_PORT: "8005"
+  SERVICE_PORT_DEV: "18005"
+  SERVICE_HEALTH_PATH: /health
+  PYTHON_VERSION: "3.11"
+  PACKAGES: ""    # OCR no tiene dependencias de packages compartidos
+
+include:
+  - project: '$CI_PROJECT_NAMESPACE/ci-templates'
+    file: '/templates/microservice.yml'
+    ref: master
+
+# Override del job test: OCR necesita Tesseract instalado (no necesita PostgreSQL)
+test:
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq git
+        tesseract-ocr tesseract-ocr-eng tesseract-ocr-spa
+        libgl1 libglib2.0-0 libgomp1
+    - python -m venv .venv
+    - source .venv/bin/activate
+    - pip install -q --upgrade pip
+    - pip install -q -e ".[dev]" 2>/dev/null || pip install -q -e .
