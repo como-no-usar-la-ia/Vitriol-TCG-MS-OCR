@@ -4,20 +4,53 @@ variables:
   SERVICE_PORT_DEV: "18005"
   SERVICE_HEALTH_PATH: /health
   PYTHON_VERSION: "3.11"
-  PACKAGES: ""    # OCR no tiene dependencias de packages compartidos
+  # Única dependencia local del pyproject (repo GitLab: vitriol-tcg/mtcg-common)
+  PACKAGES: "mtcg-common"
 
 include:
   - project: '$CI_PROJECT_NAMESPACE/ci-templates'
     file: '/templates/microservice.yml'
     ref: master
 
-# Override del job test: OCR necesita Tesseract instalado (no necesita PostgreSQL)
+# Override del job test: OCR necesita Tesseract (no necesita PostgreSQL).
+# El override pisa el before_script heredado del template, así que reproduce
+# acá los pasos de packages: mtcg-common no está en PyPI y hay que instalarla
+# de vendor/ ANTES del servicio para que `pip install -e ".[dev]"` la resuelva.
 test:
   before_script:
     - apt-get update -qq && apt-get install -y -qq git
         tesseract-ocr tesseract-ocr-eng tesseract-ocr-spa
         libgl1 libglib2.0-0 libgomp1
+    - |
+      if [ -n "${PACKAGES}" ]; then
+        mkdir -p vendor
+        for pkg in ${PACKAGES}; do
+          if [ ! -d "vendor/${pkg}/.git" ]; then
+            git clone --depth=1 \
+              "http://oauth2:${CI_CLONE_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_NAMESPACE}/${pkg}.git" \
+              "vendor/${pkg}"
+          else
+            git -C "vendor/${pkg}" pull --ff-only
+          fi
+        done
+      fi
     - python -m venv .venv
     - source .venv/bin/activate
     - pip install -q --upgrade pip
+    - |
+      if [ -n "${PACKAGES}" ]; then
+        for pkg in ${PACKAGES}; do
+          pip install -q -e "vendor/${pkg}/"
+        done
+      fi
     - pip install -q -e ".[dev]" 2>/dev/null || pip install -q -e .
+
+# Gate local (VIT-73) mientras VIT-64 fase 3 mergea el gate definitivo en
+# ci-templates: sin DEPLOY_PROD_ENABLED el deploy a .101 queda MANUAL, nunca
+# automático (en bff #82 el auto-deploy falló a medio desplegar).
+deploy:prod:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master" && $DEPLOY_PROD_ENABLED'
+      when: on_success
+    - when: manual
+      allow_failure: true

@@ -1,9 +1,10 @@
 # OCR Service - Card image text extraction
-# Tesseract (primario, rápido en CPU) + RapidOCR (fallback, mejor con fuentes fantasy)
+# RapidOCR (primario, mejor con fuentes fantasy) + Tesseract (fallback, rápido en CPU)
 FROM python:3.11-slim
 
-# Defaults: docker-compose (context: project root). CI: --build-arg SVC=.
+# Defaults: docker-compose (context: project root). CI: --build-arg SVC=. --build-arg PKGS=vendor
 ARG SVC=microservices/ocr
+ARG PKGS=packages
 
 WORKDIR /app
 
@@ -21,18 +22,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Copiar pyproject.toml primero (cache de deps)
+# Deps: fuente única de verdad = pyproject.toml (sin listas manuales de pip).
+# mtcg-common no está en PyPI: se copia de ${PKGS} y se instala antes del
+# servicio para que pip resuelva la dependencia.
 COPY ${SVC}/pyproject.toml /app/
-
-# Copiar packages compartidos necesarios
-COPY packages/mtcg-common /app/packages/mtcg-common/
-
-# Copiar código fuente del servicio
+COPY ${PKGS}/mtcg-common /app/packages/mtcg-common/
 COPY ${SVC}/src /app/src/
 
-# Instalar desde pyproject.toml (fuente única de verdad para deps)
-RUN pip install --no-cache-dir -e /app/packages/mtcg-common \
-    && pip install --no-cache-dir -e .
+RUN pip install --no-cache-dir /app/packages/mtcg-common \
+    && pip install --no-cache-dir .
 
 # Set PYTHONPATH
 ENV PYTHONPATH=/app/src
