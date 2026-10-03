@@ -1,7 +1,6 @@
 """Unit tests for OCR processor."""
 
 import base64
-from io import BytesIO
 from unittest.mock import MagicMock, patch
 
 import cv2
@@ -472,7 +471,7 @@ class TestParseSetInfo:
         # The only valid number here is "2" which is a standalone digit (too __REDACTADO_INTERNAL_API_SECRET__ for pattern 5)
         assert result["collector_number"] != "11"
 
-    def test_parse_set_info_MOl24_cleaned(self):
+    def test_parse_set_info_mol24_cleaned(self):
         """Test that 'MOl24' is pre-cleaned to 'Ol24' and becomes collector_number '124'."""
         processor = OCRProcessor()
         candidates = [{"text": "Equip MOl24 CUbisoft", "confidence": 0.85, "bbox": None}]
@@ -907,7 +906,7 @@ class TestPreCleanDigitTokens:
         # Este test verifica el comportamiento real
         assert isinstance(result, list)
 
-    def test_strips_prefix_M(self):
+    def test_strips_prefix_m(self):
         """'MOl24' → strip 'M' → 'Ol24' (M no es boundary char)."""
         processor = OCRProcessor()
         result = processor._pre_clean_digit_tokens("MOl24")

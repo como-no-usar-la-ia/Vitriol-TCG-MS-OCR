@@ -10,8 +10,8 @@ from typing import Any
 
 import cv2
 import numpy as np
-
 from mtcg_common.logging import get_logger
+
 from ocr_service.config import get_settings
 
 # Tesseract: motor primario (rápido en CPU)

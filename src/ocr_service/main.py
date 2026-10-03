@@ -2,19 +2,21 @@
 
 import signal
 import sys
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from types import FrameType
 
 import click
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
-
 from mtcg_common.logging import configure_logging, get_logger
 from mtcg_common.metrics import (
     PrometheusASGIMiddleware,
     init_metrics,
     metrics_endpoint,
 )
+
 from ocr_service import __version__
 from ocr_service.api.routes import health_router, router
 from ocr_service.config import get_settings
@@ -33,7 +35,7 @@ logger = get_logger(__name__)
 
 # Lifespan management
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage application lifespan."""
     # Initialize metrics
     init_metrics(
@@ -84,7 +86,7 @@ app.include_router(health_router)
 
 
 @app.get("/metrics")
-async def metrics():
+async def metrics() -> Response:
     """Metrics endpoint for Prometheus scraping."""
     return await metrics_endpoint()
 
@@ -103,7 +105,7 @@ def cli() -> None:
 def serve(host: str | None, port: int | None) -> None:
     """Start the HTTP API server."""
 
-    def signal_handler(sig, frame):
+    def signal_handler(sig: int, frame: FrameType | None) -> None:
         print("Received shutdown signal")
         sys.exit(0)
 

@@ -1,16 +1,16 @@
 """HTTP API routes for OCR Service."""
 
+import asyncio
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, status
-
 from mtcg_common.logging import get_logger
 
 from ocr_service import __version__
 from ocr_service.api.schemas import (
     HealthResponse,
-    OCRRegion,
     OCRRequest,
     OCRResponse,
     OCRTextCandidate,
@@ -25,6 +25,20 @@ router = APIRouter(prefix="/ocr", tags=["OCR"])
 health_router = APIRouter(tags=["Health"])
 
 settings = get_settings()
+
+
+def _save_debug_image(image_bytes: bytes, image_format: str) -> None:
+    """Guardar imagen recibida para construir dataset de tests (modo debug opt-in)."""
+    import uuid
+
+    debug_dir = Path(settings.debug_images_dir)
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"{uuid.uuid4()}.{image_format}"
+    try:
+        (debug_dir / filename).write_bytes(image_bytes)
+        logger.info("Debug image saved: %s", debug_dir / filename)
+    except Exception:
+        logger.warning("Failed to save debug image", exc_info=True)
 
 
 @router.post("/extract", response_model=OCRResponse)
@@ -96,17 +110,9 @@ async def extract_text(request: OCRRequest) -> OCRResponse:
 
     # Guardar imagen para dataset de tests si el modo debug está activo.
     # Activar con OCR_SAVE_DEBUG_IMAGES=true en .env para capturar imágenes reales.
+    # El IO de disco va a un thread: un endpoint async no debe bloquear el event loop.
     if settings.save_debug_images:
-        import uuid
-        from pathlib import Path
-        debug_dir = Path(settings.debug_images_dir)
-        debug_dir.mkdir(parents=True, exist_ok=True)
-        filename = f"{uuid.uuid4()}.{image_format}"
-        try:
-            (debug_dir / filename).write_bytes(image_bytes)
-            logger.info("Debug image saved: %s", debug_dir / filename)
-        except Exception:
-            logger.warning("Failed to save debug image", exc_info=True)
+        await asyncio.to_thread(_save_debug_image, image_bytes, image_format)
 
     # Process image
     try:
@@ -170,5 +176,5 @@ async def health_check() -> HealthResponse:
         status="healthy",
         service="ocr-service",
         version=__version__,
-        timestamp=datetime.now(timezone.utc).isoformat(),
+        timestamp=datetime.now(UTC).isoformat(),
     )

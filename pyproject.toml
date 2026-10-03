@@ -79,9 +79,18 @@ target-version = "py311"
 select = ["E", "F", "W", "I", "N", "UP", "ASYNC", "S"]
 ignore = ["E501"]
 
+[tool.ruff.lint.per-file-ignores]
+# S101: assert es el mecanismo idiomático de los tests (bandit lo pensó para código de prod)
+"tests/**" = ["S101"]
+
 [tool.mypy]
 python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
 plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+# Motores OCR sin stubs ni py.typed upstream
+module = ["pytesseract", "rapidocr_onnxruntime"]
+ignore_missing_imports = true

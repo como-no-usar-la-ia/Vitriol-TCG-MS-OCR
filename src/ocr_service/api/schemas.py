@@ -1,12 +1,12 @@
 """Request/Response schemas for OCR Service API."""
 
-from enum import Enum
+from enum import StrEnum
 from typing import Annotated
 
 from pydantic import BaseModel, Field
 
 
-class OCRRegion(str, Enum):
+class OCRRegion(StrEnum):
     """Region of the card to focus OCR on."""
 
     TOP = "top"  # Top portion (card name)

@@ -37,7 +37,8 @@ class Settings(BaseServiceSettings):
     # Debug: guardar imágenes recibidas para construir dataset de tests
     # Activar con OCR_SAVE_DEBUG_IMAGES=true en .env o docker-compose
     save_debug_images: bool = False
-    debug_images_dir: str = "/tmp/ocr_debug"
+    # noqa: S108 — directorio de debug opt-in para dataset de tests, no contiene datos sensibles
+    debug_images_dir: str = "/tmp/ocr_debug"  # noqa: S108
 
 
 @lru_cache

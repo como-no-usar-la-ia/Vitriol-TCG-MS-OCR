@@ -1,10 +1,8 @@
 """Integration tests for OCR Service with real images."""
 
 import base64
-from pathlib import Path
 
 import pytest
-
 
 # ================================================================================
 # Fixtures
@@ -20,8 +18,9 @@ def synthetic_card_image_base64():
     - Card type: "Instant"
     - Card text: "Lightning Bolt deals 3 damage to any target."
     """
-    from PIL import Image, ImageDraw, ImageFont
     from io import BytesIO
+
+    from PIL import Image, ImageDraw, ImageFont
 
     # Create image similar to card (262x370 is approximate card ratio)
     width, height = 262, 370
@@ -62,8 +61,9 @@ def synthetic_card_image_base64():
 @pytest.fixture
 def multiple_texts_image_base64():
     """Create an image with multiple text regions."""
-    from PIL import Image, ImageDraw, ImageFont
     from io import BytesIO
+
+    from PIL import Image, ImageDraw, ImageFont
 
     width, height = 300, 200
     img = Image.new('RGB', (width, height), color='white')
@@ -96,9 +96,9 @@ class TestOCRWithRealImages:
     @pytest.mark.asyncio
     async def test_extract_lightning_bolt_from_synthetic_card(self, synthetic_card_image_base64):
         """Test that OCR extracts 'Lightning Bolt' from a synthetic card image."""
-        from ocr_service.core.processor import get_ocr_processor
-
         import re
+
+        from ocr_service.core.processor import get_ocr_processor
         match = re.match(r"^data:image/\w+;base64,(.+)$", synthetic_card_image_base64)
         image_bytes = base64.b64decode(match.group(1))
 
@@ -120,9 +120,9 @@ class TestOCRWithRealImages:
     @pytest.mark.asyncio
     async def test_extract_with_full_region(self, synthetic_card_image_base64):
         """Test extraction with full region (not just top)."""
-        from ocr_service.core.processor import get_ocr_processor
-
         import re
+
+        from ocr_service.core.processor import get_ocr_processor
         match = re.match(r"^data:image/\w+;base64,(.+)$", synthetic_card_image_base64)
         image_bytes = base64.b64decode(match.group(1))
 
@@ -139,9 +139,9 @@ class TestOCRWithRealImages:
     @pytest.mark.asyncio
     async def test_extract_multiple_text_regions(self, multiple_texts_image_base64):
         """Test extraction from image with multiple distinct text regions."""
-        from ocr_service.core.processor import get_ocr_processor
-
         import re
+
+        from ocr_service.core.processor import get_ocr_processor
         match = re.match(r"^data:image/\w+;base64,(.+)$", multiple_texts_image_base64)
         image_bytes = base64.b64decode(match.group(1))
 
@@ -159,9 +159,9 @@ class TestOCRWithRealImages:
     @pytest.mark.asyncio
     async def test_image_dimensions_returned(self, synthetic_card_image_base64):
         """Test that image dimensions are returned correctly."""
-        from ocr_service.core.processor import get_ocr_processor
-
         import re
+
+        from ocr_service.core.processor import get_ocr_processor
         match = re.match(r"^data:image/\w+;base64,(.+)$", synthetic_card_image_base64)
         image_bytes = base64.b64decode(match.group(1))
 
@@ -182,6 +182,7 @@ class TestOCREndpointWithRealImages:
     async def test_endpoint_extracts_lightning_bolt(self, synthetic_card_image_base64):
         """Test that the endpoint extracts card name correctly."""
         from fastapi.testclient import TestClient
+
         from ocr_service.main import app
 
         client = TestClient(app)
@@ -207,6 +208,7 @@ class TestOCREndpointWithRealImages:
     async def test_processing_time_reasonable(self, synthetic_card_image_base64):
         """Test that processing completes in reasonable time."""
         from fastapi.testclient import TestClient
+
         from ocr_service.main import app
 
         client = TestClient(app)

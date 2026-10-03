@@ -28,7 +28,6 @@ from typing import NamedTuple
 
 import pytest
 
-
 # ================================================================================
 # Helpers — convención de nombres
 # ================================================================================
@@ -427,6 +426,7 @@ class TestOCREndpointWithRealPhotos:
     async def test_endpoint_processes_good_image(self, good_card_image: CardImage):
         """API endpoint should process good images correctly."""
         from fastapi.testclient import TestClient
+
         from ocr_service.main import app
 
         client = TestClient(app)
