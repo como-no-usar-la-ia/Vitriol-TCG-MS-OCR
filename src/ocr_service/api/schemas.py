@@ -50,6 +50,16 @@ class SetInfo(BaseModel):
     )
 
 
+class LexiconMatch(BaseModel):
+    """Un candidato de carta tras el matching contra el léxico."""
+
+    display: str = Field(..., description="Nombre canónico de la carta")
+    score: float = Field(..., ge=0.0, le=1.0, description="Score de match (1 = exacto)")
+    distance: int = Field(..., description="Distancia Levenshtein contra la clave")
+    lang: str = Field(..., description="Idioma de la clave matcheada ('en', 'es', ...)")
+    set_hint: str | None = Field(None, description="Set code de la impresión matcheada")
+
+
 class OCRResponse(BaseModel):
     """Response schema for OCR text extraction."""
 
@@ -73,6 +83,10 @@ class OCRResponse(BaseModel):
     detected_language: str | None = Field(
         None,
         description="Detected card language ISO code (en, es, fr, de, it, pt, ja, ko, ru). Only set when region=auto.",
+    )
+    matches: list[LexiconMatch] = Field(
+        default_factory=list,
+        description="Top matches contra el léxico de nombres (loop cerrado). Vacío si no hay léxico configurado.",
     )
 
 
