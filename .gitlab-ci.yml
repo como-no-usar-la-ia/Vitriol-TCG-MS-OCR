@@ -48,7 +48,17 @@ test:
 # Gate local (VIT-73) mientras VIT-64 fase 3 mergea el gate definitivo en
 # ci-templates: sin DEPLOY_PROD_ENABLED el deploy a .101 queda MANUAL, nunca
 # automático (en bff #82 el auto-deploy falló a medio desplegar).
+#
+# El manual catch-all hace que el job exista también en pipelines de MR
+# (merge_request_event), donde el template no crea `build`: el `needs: [build]`
+# heredado rompía la CREACIÓN del pipeline ("Unable to run pipeline").
+# optional:true lo hace tolerante a que build falte (artifacts:true intacto
+# para cuando existe).
 deploy:prod:
+  needs:
+    - job: build
+      artifacts: true
+      optional: true
   rules:
     - if: '$CI_COMMIT_BRANCH == "master" && $DEPLOY_PROD_ENABLED'
       when: on_success
