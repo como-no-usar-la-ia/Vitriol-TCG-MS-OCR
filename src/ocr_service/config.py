@@ -40,6 +40,10 @@ class Settings(BaseServiceSettings):
     # noqa: S108 — directorio de debug opt-in para dataset de tests, no contiene datos sensibles
     debug_images_dir: str = "/tmp/ocr_debug"  # noqa: S108
 
+    # Léxico de nombres para matcheo post-OCR (loop cerrado del scanner).
+    # Rutas a los *slim.jsonl separadas por ':' (default + ES). Vacío = deshabilitado.
+    lexicon_path: str = ""
+
 
 @lru_cache
 def get_settings() -> Settings:

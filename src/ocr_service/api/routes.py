@@ -4,6 +4,7 @@ import asyncio
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, HTTPException, status
 from mtcg_common.logging import get_logger
@@ -11,6 +12,7 @@ from mtcg_common.logging import get_logger
 from ocr_service import __version__
 from ocr_service.api.schemas import (
     HealthResponse,
+    LexiconMatch,
     OCRRequest,
     OCRResponse,
     OCRTextCandidate,
@@ -19,12 +21,38 @@ from ocr_service.api.schemas import (
 from ocr_service.config import get_settings
 from ocr_service.core.processor import get_ocr_processor
 
+if TYPE_CHECKING:
+    from ocr_service.core.lexicon_matcher import LexiconMatcher
+
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/ocr", tags=["OCR"])
 health_router = APIRouter(tags=["Health"])
 
 settings = get_settings()
+
+# Léxico de nombres para matcheo post-OCR (loop cerrado). Singleton lazy:
+# si el archivo no está configurado, el match queda deshabilitado (fail-open).
+_lexicon_matcher: "LexiconMatcher | bool | None" = None
+
+
+def _get_lexicon_matcher() -> "LexiconMatcher | None":
+    global _lexicon_matcher
+    if _lexicon_matcher is None:
+        raw = settings.lexicon_path
+        paths = [p.strip() for p in raw.split(":") if p.strip()]
+        existing = [p for p in paths if Path(p).exists()]
+        if not existing:
+            logger.warning("Léxico no configurado (lexicon_path=%r): match deshabilitado", raw)
+            _lexicon_matcher = False  # sentinel: deshabilitado
+        else:
+            from ocr_service.core.lexicon_matcher import LexiconMatcher
+
+            matcher = LexiconMatcher()
+            matcher.load_slim(existing)
+            logger.info("Léxico cargado (%d archivos): %s", len(existing), matcher.stats())
+            _lexicon_matcher = matcher
+    return _lexicon_matcher if not isinstance(_lexicon_matcher, bool) else None
 
 
 def _save_debug_image(image_bytes: bytes, image_format: str) -> None:
@@ -153,6 +181,26 @@ async def extract_text(request: OCRRequest) -> OCRResponse:
             footer_language=result["set_info"].get("footer_language"),
         )
 
+    # Loop cerrado: match del texto OCR contra el léxico de nombres reales.
+    # Fail-open: sin léxico configurado, matches=[] y el flujo de antes sigue igual.
+    matches_models: list[LexiconMatch] = []
+    matcher = _get_lexicon_matcher()
+    if matcher and result.get("text"):
+        try:
+            set_hint = set_info.set_code if set_info else None
+            for m in matcher.match(result["text"], set_code=set_hint, top_k=3):
+                matches_models.append(
+                    LexiconMatch(
+                        display=m.display,
+                        score=m.score,
+                        distance=m.distance,
+                        lang=m.lang,
+                        set_hint=m.set_hint,
+                    )
+                )
+        except Exception:
+            logger.warning("Lexicon match falló (fail-open, matches=[])", exc_info=True)
+
     return OCRResponse(
         text=result["text"],
         confidence=result["confidence"],
@@ -162,6 +210,7 @@ async def extract_text(request: OCRRequest) -> OCRResponse:
         image_dimensions=result.get("dimensions"),
         set_info=set_info,
         detected_language=result.get("detected_language"),
+        matches=matches_models,
     )
 
 

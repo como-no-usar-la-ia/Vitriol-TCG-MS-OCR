@@ -6,7 +6,7 @@ import re
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
-from typing import Any
+from typing import Any, cast
 
 import cv2
 import numpy as np
@@ -240,7 +240,7 @@ class OCRProcessor:
         disponible.
         """
         if self._rapidocr is not None:
-            return self._rapidocr(image)
+            return cast("tuple[list | None, Any]", self._rapidocr(image))
 
         # Fallback a Tesseract si RapidOCR no está disponible en el entorno
         if _TESSERACT_AVAILABLE:
@@ -369,7 +369,7 @@ class OCRProcessor:
         contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
         best_contour = None
-        max_area = 0
+        max_area = 0.0
         for contour in contours:
             area = cv2.contourArea(contour)
             if area < image_area * 0.1:
@@ -495,6 +495,36 @@ class OCRProcessor:
         else:
             top_candidates = top_small_cands
             logger.debug("Adaptive top OCR: 6%%=%.1f → OK", score_small)
+
+        # Fallback full-frame: si ninguno de los crops top encontró texto
+        # (carta chica en el frame, barra de nombre fuera de los crops, marco
+        # de la cámara tapando), OCR de la carta completa y seleccionar el
+        # mejor candidato por posición (menor Y gana: la barra está arriba).
+        # Verificado con el corpus: rescata fotos cuyo top-crop da vacío
+        # pero cuyo full-region lee el nombre perfecto.
+        if not any(c.get("text") for c in top_candidates):
+            full_result, _ = self._run_ocr(enhanced, "full")
+            full_cands = self._parse_ocr_result(full_result)
+            if full_cands:
+                # En full-frame el texto de reglas (líneas largas, mitad de la
+                # carta) le gana al nombre por longitud. La barra del nombre
+                # está siempre en el 8-12% superior: quedarse solo con
+                # candidatos cuyo centro-Y esté en el 15% superior.
+                def _avg_y(c: dict[str, Any]) -> float:
+                    bbox = c.get("bbox") or []
+                    if not bbox:
+                        return 1e9
+                    return float(sum(pt[1] for pt in bbox)) / len(bbox)
+
+                h_img = enhanced.shape[0]
+                upper = [c for c in full_cands if _avg_y(c) <= h_img * 0.15]
+                if upper:
+                    full_cands = upper
+                top_candidates = full_cands
+                logger.debug(
+                    "Full-frame fallback: %d candidatos, %d en franja superior",
+                    len(self._parse_ocr_result(full_result)), len(full_cands),
+                )
 
         bottom_candidates = self._parse_ocr_result(bottom_result, clean_for_set=True)
         logger.debug("Top candidates: %s", [c['text'] for c in top_candidates])
@@ -673,8 +703,8 @@ class OCRProcessor:
         if not candidates_with_bbox:
             return None
 
-        def _avg_y(c: dict) -> float:
-            return sum(pt[1] for pt in c["bbox"]) / len(c["bbox"])
+        def _avg_y(c: dict[str, Any]) -> float:
+            return float(sum(pt[1] for pt in c["bbox"])) / len(c["bbox"])
 
         max_y = max(_avg_y(c) for c in candidates_with_bbox)
         # Footer: candidatos dentro del 20% inferior del rango Y (mínimo 50px).
@@ -841,10 +871,10 @@ class OCRProcessor:
 
         # Pattern 2: Code con dash - "LAI-001", "SS2-4"
         if not set_code:
-            match = _RE_DASH.search(normalized_text)
-            if match:
-                potential_code = match.group(1)
-                potential_num = match.group(2)
+            dash_match = _RE_DASH.search(normalized_text)
+            if dash_match:
+                potential_code = dash_match.group(1)
+                potential_num = dash_match.group(2)
                 if self._is_valid_set_candidate(potential_code):
                     normalized_num = self._normalize_collector_number(potential_num)
                     logger.debug("Found dash pattern: %s-%s", potential_code, normalized_num)
@@ -901,9 +931,9 @@ class OCRProcessor:
 
         # Pattern 4: Number con slash "317/200"
         if not collector_number:
-            match = _RE_SLASH_NUM.search(normalized_text)
-            if match:
-                collector_number = self._normalize_collector_number(match.group(1))
+            slash_match = _RE_SLASH_NUM.search(normalized_text)
+            if slash_match:
+                collector_number = self._normalize_collector_number(slash_match.group(1))
                 logger.debug("Found slash pattern: collector_number=%s", collector_number)
 
         # Early exit: si ya tenemos set_code Y collector_number, saltar patterns 5-6
