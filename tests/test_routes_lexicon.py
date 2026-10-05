@@ -43,8 +43,16 @@ def _b64(path: Path) -> str:
 PHOTO_EZURI = Path(__file__).parent / "test_cards" / "edge_cases" / "Ezuri, Stalker of Spheres.jpg"
 PHOTO_RHONAS = Path(__file__).parent / "test_cards" / "edge_cases" / "Rhonas's Momument.jpg"
 
+# Las fotos son artefactos locales (test_cards/ está gitignored): sin ellas los
+# E2E no corren (igual que test_ocr_real_photos.py).
+_requires_photo = pytest.mark.skipif(
+    not (PHOTO_EZURI.exists() and PHOTO_RHONAS.exists()),
+    reason="No test card images found in tests/test_cards/. Add photos to run these tests.",
+)
+
 
 class TestLexiconDisabled:
+    @_requires_photo
     def test_sin_lexico_matches_vacios(self, monkeypatch: pytest.MonkeyPatch):
         """Fail-open: sin lexicon_path configurado, matches=[] y 200 OK."""
         import ocr_service.api.routes as routes_mod
@@ -59,6 +67,7 @@ class TestLexiconDisabled:
 
 
 class TestLexiconEnabled:
+    @_requires_photo
     def test_con_lexico_devuelve_matches(self, monkeypatch: pytest.MonkeyPatch, lexicon_file: Path):
         import ocr_service.api.routes as routes_mod
         from ocr_service.core.lexicon_matcher import LexiconMatcher
