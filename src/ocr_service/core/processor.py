@@ -4,6 +4,7 @@ import asyncio
 import difflib
 import re
 import shutil
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import Any, cast
@@ -67,6 +68,12 @@ _UNSHARP_BETA = -0.5
 
 # Score threshold para adaptive top OCR
 _ADAPTIVE_TOP_SCORE_THRESHOLD = 5.0
+
+# Filtro de basura en región nombre (VIT-110): glifos que el OCR confunde
+# entre sí; un texto casi compuesto por ellos (con algún dígito) es ruido.
+_AMBIGUOUS_GLYPHS = frozenset("lI1|80O")
+_MIN_NAME_LETTER_RATIO = 0.6
+_AMBIGUOUS_RATIO = 0.75
 
 # Normalización de posición (asunción max height)
 _MAX_POSITION_HEIGHT = 1000
@@ -133,6 +140,70 @@ _LAIREN_KEYWORDS = [
 def get_ocr_processor() -> "OCRProcessor":
     """Get cached OCR processor instance."""
     return OCRProcessor()
+
+
+# --- Filtro de basura en región nombre (VIT-110) ---
+# La barra de nombre cortada por el borde del crop produce lecturas basura
+# ("wanlond", "巴米", "ll8ll") que el scorer elegía por longitud*confianza.
+# Se descartan ANTES del scoring top-1: sin candidatos válidos se dispara el
+# fallback full-frame (que rescata el nombre real) o se queda sin texto.
+
+
+def _is_garbage_name(text: str) -> bool:
+    """True si el texto leído no puede ser un nombre de carta.
+
+    Reglas (de mayor a menor señal):
+    1. Script no latino (CJK, coreano, cirílico...): el OCR lee glifos del
+       arte o de los símbolos de maná como caracteres de otros alfabetos.
+    2. Proporción de letras baja: números de coleccionista, P/T y años de
+       copyright no son nombres.
+    3. Glifos ambiguos l/1/I/8: un token casi compuesto por ellos y con al
+       menos un dígito es ruido ("ll8ll"), no una palabra real.
+    """
+    if not text:
+        return False
+    if any(
+        c.isalpha() and "LATIN" not in unicodedata.name(c, "")
+        for c in text
+    ):
+        return True
+    compact = text.replace(" ", "")
+    if not compact:
+        return False
+    letters = sum(c.isalpha() for c in compact)
+    if letters / len(compact) < _MIN_NAME_LETTER_RATIO:
+        return True
+    ambiguous = sum(c in _AMBIGUOUS_GLYPHS for c in compact)
+    if (
+        len(compact) >= 4
+        and any(c.isdigit() for c in compact)
+        and ambiguous / len(compact) >= _AMBIGUOUS_RATIO
+    ):
+        return True
+    return False
+
+
+def _filter_name_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Descartar candidatos que no pueden ser un nombre de carta.
+
+    Reglas de texto de _is_garbage_name más un piso de confianza: las
+    lecturas legibles del corpus dan >= 0.9, la basura por nombre cortado
+    0.5-0.66 ("wanlond" 0.56, "onm" 0.52 — latin puro que las reglas de
+    caracteres no ven). Devuelve [] si nada califica: nunca emite basura.
+    """
+    filtered = [
+        c for c in candidates
+        if c.get("text")
+        and c["confidence"] >= settings.min_name_confidence
+        and not _is_garbage_name(c["text"])
+    ]
+    if len(filtered) < len(candidates):
+        logger.debug(
+            "Filtro de basura nombre: %d -> %d candidatos",
+            len(candidates),
+            len(filtered),
+        )
+    return filtered
 
 
 class OCRProcessor:
@@ -321,6 +392,8 @@ class OCRProcessor:
 
         # Parse results
         candidates = self._parse_ocr_result(result)
+        if region == "top":
+            candidates = _filter_name_candidates(candidates)
 
         if not candidates:
             response = {
@@ -478,13 +551,16 @@ class OCRProcessor:
         top_result_small, _ = top_future.result()
         bottom_result, _ = bottom_future.result()
 
-        top_small_cands = self._parse_ocr_result(top_result_small)
+        # Filtro de basura ANTES del scoring adaptativo: los crops que solo
+        # leyeron ruido del nombre cortado cuentan como vacíos y habilitan
+        # el fallback full-frame.
+        top_small_cands = _filter_name_candidates(self._parse_ocr_result(top_result_small))
         score_small = sum(len(c["text"]) * c["confidence"] for c in top_small_cands)
 
         # Si el crop pequeño no dio resultado confiable, probar con crop grande
         if score_small < _ADAPTIVE_TOP_SCORE_THRESHOLD:
             top_result_large, _ = self._run_ocr(top_large, "top")
-            top_large_cands = self._parse_ocr_result(top_result_large)
+            top_large_cands = _filter_name_candidates(self._parse_ocr_result(top_result_large))
             score_large = sum(len(c["text"]) * c["confidence"] for c in top_large_cands)
             top_candidates = top_large_cands if score_large > score_small else top_small_cands
             logger.debug(
@@ -520,7 +596,7 @@ class OCRProcessor:
                 upper = [c for c in full_cands if _avg_y(c) <= h_img * 0.15]
                 if upper:
                     full_cands = upper
-                top_candidates = full_cands
+                top_candidates = _filter_name_candidates(full_cands)
                 logger.debug(
                     "Full-frame fallback: %d candidatos, %d en franja superior",
                     len(self._parse_ocr_result(full_result)), len(full_cands),

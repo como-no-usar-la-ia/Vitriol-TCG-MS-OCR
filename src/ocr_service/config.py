@@ -33,6 +33,10 @@ class Settings(BaseServiceSettings):
     # Preprocessing settings
     crop_top_ratio: float = 0.25  # Crop top 25% for card name
     min_confidence: float = 0.3  # Minimum confidence to return text
+    # Piso de confianza para aceptar un candidato como nombre de carta.
+    # Las lecturas legibles del corpus dan >= 0.9; la basura por barra de
+    # nombre cortada, 0.5-0.66 ("wanlond" 0.56, "onm" 0.52).
+    min_name_confidence: float = 0.6
 
     # Debug: guardar imágenes recibidas para construir dataset de tests
     # Activar con OCR_SAVE_DEBUG_IMAGES=true en .env o docker-compose
