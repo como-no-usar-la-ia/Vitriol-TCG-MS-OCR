@@ -1,0 +1,78 @@
+{
+  "description": "Corpus de regresion VIT-110: 6 escaneos reales de la prueba del board (VIT-105, 2026-10-12 15:19-15:24 UTC, mazo Kassandra / deck_id 2a6e9016-f473-47a4-9cff-692706af906d). Imagenes debug capturadas por el servicio (OCR_SAVE_DEBUG_IMAGES=true) y lecturas de produccion extraidas de Loki (service=ocr). Mapeo request_id <-> imagen verificado por timestamp en logs del BFF.",
+  "expected_source": "Resultados congelados ejecutando el pipeline post-fix (RapidOCR primario); verificado localmente 2026-10-12.",
+  "cases": [
+    {
+      "image": "e9d715b8-aa9f-4aca-961d-8576982caeb9.jpeg",
+      "request_id": "04146b99",
+      "real_card": "Angelic Destiny",
+      "set_code": "FDN",
+      "collector_number": "565",
+      "production_reading": [],
+      "production_text": "",
+      "known_garbage": [],
+      "expected_text": "Angelic Destiny",
+      "notes": "Nombre bajo el borde del crop 13%: el build deployado en la prueba no leyo nada (sin fallback full-frame); master con fallback ya rescataba el nombre. Sin basura en produccion."
+    },
+    {
+      "image": "df903a39-5309-4fc9-be0b-30582effa0b0.jpeg",
+      "request_id": "7308d18b",
+      "real_card": "Aurelia, the Warleader",
+      "set_code": "FDN",
+      "collector_number": "651",
+      "production_reading": ["wanlond"],
+      "production_text": "wanlond",
+      "known_garbage": ["wanlond", "223米#"],
+      "expected_text": "Aurelia, the Warleader",
+      "notes": "FALLO 1 de la prueba: barra de nombre cortada por el crop 13%, el OCR leyo 'wanlond' (conf 0.564) y el scorer lo eligio por ser el unico candidato. El full-frame lee el nombre real con conf 0.97."
+    },
+    {
+      "image": "7ab60336-4be6-48de-9e7f-947928d92af4.jpeg",
+      "request_id": "56484af6",
+      "real_card": "Boros Charm",
+      "set_code": "FDN",
+      "collector_number": "721",
+      "production_reading": ["巴米", "ll8ll", "ll8ll 巴米"],
+      "production_text": "ll8ll",
+      "known_garbage": ["巴米", "ll8ll", "ll8ll 巴米", "223米#"],
+      "expected_text": "Boros Charm",
+      "notes": "FALLO 2 de la prueba: mismo corte de crop; 'll8ll' gano el scoring con 0.908 (len*conf) y tambien aparecio '巴米' (glifos CJK del maná cortado). El full-frame lee 'Boros Charm' con conf 0.98."
+    },
+    {
+      "image": "1643dd71-1782-4051-a803-dd3a8b758f64.jpeg",
+      "request_id": "8f9e42d4",
+      "real_card": "Boros Charm",
+      "set_code": null,
+      "collector_number": null,
+      "production_reading": [],
+      "production_text": "",
+      "known_garbage": ["onm"],
+      "expected_text": "Boros Charm",
+      "notes": "Segunda foto de la misma carta, mas cortada todavia y sin footer legible (set_info vacio). El build deployado no leyo nada; master sin filtro leyo 'onm' (conf 0.52, latin puro invisible a las reglas de caracteres: lo mata el piso de confianza). Post-fix el full-frame rescata 'Boros Charm' (conf 0.97) incluso sin set_info."
+    },
+    {
+      "image": "dcbbb2dc-93ea-4041-b14d-967959c8620f.jpeg",
+      "request_id": "523230e5",
+      "real_card": "Boros Charm",
+      "set_code": "FDN",
+      "collector_number": "721",
+      "production_reading": ["Boros", "Charm"],
+      "production_text": "Boros Charm",
+      "known_garbage": [],
+      "expected_text": "Boros Charm",
+      "notes": "Caso bueno de la prueba: nombre legible en el crop 13%, el scorer combino 'Boros' + 'Charm'."
+    },
+    {
+      "image": "6d23ab61-c5cb-416b-901e-703f67f75f7a.jpeg",
+      "request_id": "eefc0524",
+      "real_card": "Divine Resilience",
+      "set_code": "FDN",
+      "collector_number": "10",
+      "production_reading": ["Divine Resilience"],
+      "production_text": "Divine Resilience",
+      "known_garbage": [],
+      "expected_text": "Divine Resilience",
+      "notes": "Caso bueno de la prueba: nombre legible de una sola linea (conf 0.99)."
+    }
+  ]
+}
