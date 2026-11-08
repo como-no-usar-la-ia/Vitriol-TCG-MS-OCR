@@ -1,9 +1,10 @@
 """Request/Response schemas for OCR Service API."""
 
+import math
 from enum import StrEnum
 from typing import Annotated
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class OCRRegion(StrEnum):
@@ -24,6 +25,30 @@ class OCRRequest(BaseModel):
         description="Region of card to focus on (top=name, bottom=set info, full=entire card, auto=both top and bottom)",
     )
     game: str | None = Field(None, description="Game identifier: 'mtg', 'lairen', etc.")
+    card_quad: list[list[float]] | None = Field(
+        None,
+        description=(
+            "Contorno de la carta detectado on-device por el cliente: "
+            "4 puntos [x, y] en píxeles de la imagen enviada. "
+            "Solo aplica con region=auto; omitir en clientes viejos."
+        ),
+    )
+
+    @field_validator("card_quad")
+    @classmethod
+    def validate_card_quad(cls, value: list[list[float]] | None) -> list[list[float]] | None:
+        """Forma mínima del quad (4 puntos finitos): la geometría (área/aspect)
+        la valida el processor, que sabe las dimensiones de la imagen."""
+        if value is None:
+            return value
+        if len(value) != 4:
+            raise ValueError("card_quad debe tener exactamente 4 puntos")
+        for point in value:
+            if len(point) != 2:
+                raise ValueError("cada punto de card_quad debe ser [x, y]")
+            if not all(isinstance(coord, (int, float)) and math.isfinite(coord) for coord in point):
+                raise ValueError("las coordenadas de card_quad deben ser números finitos")
+        return value
 
 
 class OCRTextCandidate(BaseModel):
@@ -87,6 +112,10 @@ class OCRResponse(BaseModel):
     matches: list[LexiconMatch] = Field(
         default_factory=list,
         description="Top matches contra el léxico de nombres (loop cerrado). Vacío si no hay léxico configurado.",
+    )
+    card_detected: bool | None = Field(
+        None,
+        description="True si la carta fue localizada y recortada (quad del cliente o detección propia). Solo con region=auto.",
     )
 
 

@@ -149,6 +149,7 @@ async def extract_text(request: OCRRequest) -> OCRResponse:
             image_bytes=image_bytes,
             region=request.region.value,
             game=request.game,
+            card_quad=request.card_quad,
         )
     except Exception:
         logger.exception("OCR processing failed")
@@ -211,6 +212,7 @@ async def extract_text(request: OCRRequest) -> OCRResponse:
         set_info=set_info,
         detected_language=result.get("detected_language"),
         matches=matches_models,
+        card_detected=result.get("card_detected"),
     )
 
 

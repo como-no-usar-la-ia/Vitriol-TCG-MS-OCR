@@ -214,3 +214,62 @@ class TestGameParameter:
         assert response.status_code == 200
         data = response.json()
         assert "candidates" in data
+
+
+class TestCardQuadParameter:
+    """Tests del parámetro card_quad (contorno de carta detectado on-device)."""
+
+    def test_extract_with_valid_card_quad(self, client, sample_image_base64):
+        """card_quad válido (4 puntos): aceptado y expone card_detected."""
+        response = client.post(
+            "/ocr/extract",
+            json={
+                "image": sample_image_base64,
+                "region": "auto",
+                "card_quad": [[20, 10], [180, 10], [180, 90], [20, 90]],
+            },
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert "card_detected" in data
+        assert isinstance(data["card_detected"], bool)
+
+    def test_extract_without_card_quad(self, client, sample_image_base64):
+        """Sin card_quad (cliente viejo): request válido igual que antes."""
+        response = client.post(
+            "/ocr/extract",
+            json={"image": sample_image_base64, "region": "auto"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert "card_detected" in data
+
+    def test_extract_rejects_card_quad_with_3_points(self, client, sample_image_base64):
+        """card_quad con 3 puntos: 422 por el field_validator."""
+        response = client.post(
+            "/ocr/extract",
+            json={
+                "image": sample_image_base64,
+                "region": "auto",
+                "card_quad": [[0, 0], [100, 0], [0, 100]],
+            },
+        )
+
+        assert response.status_code == 422
+
+    def test_extract_rejects_card_quad_non_finite(self, client, sample_image_base64):
+        """card_quad con coordenadas no finitas: 422."""
+        response = client.post(
+            "/ocr/extract",
+            json={
+                "image": sample_image_base64,
+                "region": "auto",
+                "card_quad": [
+                    ["a", 0], [100, 0], [100, 100], [0, 100],
+                ],
+            },
+        )
+
+        assert response.status_code == 422

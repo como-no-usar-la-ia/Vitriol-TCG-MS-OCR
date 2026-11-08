@@ -38,6 +38,15 @@ class Settings(BaseServiceSettings):
     # nombre cortada, 0.5-0.66 ("wanlond" 0.56, "onm" 0.52).
     min_name_confidence: float = 0.6
 
+    # Detección de carta (recorte/rectificación antes del OCR).
+    # Gate de área bajo: las fotos de galería y la carta a distancia media
+    # (40-70% del frame) deben recortarse server-side; el caso "carta llena
+    # el frame" lo cubre cualquier gate. El aspect prioriza contornos con
+    # proporción de carta MTG (63x88 ≈ 0.716) y excluye fondos alargados.
+    card_min_area_ratio: float = 0.35
+    card_aspect_min: float = 0.55
+    card_aspect_max: float = 0.90
+
     # Debug: guardar imágenes recibidas para construir dataset de tests
     # Activar con OCR_SAVE_DEBUG_IMAGES=true en .env o docker-compose
     save_debug_images: bool = False

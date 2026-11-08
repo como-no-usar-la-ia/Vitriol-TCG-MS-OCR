@@ -757,8 +757,9 @@ class TestDetectCardRegion:
         # Draw a white card-shaped rectangle (aspect ~5:7, ~85% of image area)
         cv2.rectangle(image, (10, 10), (490, 680), (255, 255, 255), -1)
 
-        result = processor._detect_card_region(image)
+        result, detected = processor._detect_card_region(image)
 
+        assert detected is True
         # Should crop to approximately the card area
         h, w = result.shape[:2]
         assert 400 < w < 500, f"Width {w} not in expected range"
@@ -771,10 +772,11 @@ class TestDetectCardRegion:
         # Uniform gray image - no edges to detect
         image = np.full((400, 300, 3), 128, dtype=np.uint8)
 
-        result = processor._detect_card_region(image)
+        result, detected = processor._detect_card_region(image)
 
         # Should return original image unchanged
         assert result.shape == image.shape
+        assert detected is False
 
     def test_detect_card_ignores_small_contours(self):
         """Test that small rectangles are ignored."""
@@ -784,10 +786,92 @@ class TestDetectCardRegion:
         image = np.zeros((600, 400, 3), dtype=np.uint8)
         cv2.rectangle(image, (180, 280), (220, 320), (255, 255, 255), -1)
 
-        result = processor._detect_card_region(image)
+        result, detected = processor._detect_card_region(image)
 
         # Should return original (small rect ignored)
         assert result.shape == image.shape
+        assert detected is False
+
+    def test_detect_card_partial_coverage(self):
+        """Carta al ~43% del frame (galería / carta a distancia media).
+
+        Con el gate histórico de 0.80 esta imagen no se recortaba y los
+        crops porcentuales caían sobre el frame desplazado (bug original
+        del escaneo).
+        """
+        processor = OCRProcessor()
+
+        image = np.zeros((700, 500, 3), dtype=np.uint8)
+        # Rect con aspect de carta (330/460 ≈ 0.717) y ~43% del área
+        cv2.rectangle(image, (85, 120), (415, 580), (255, 255, 255), -1)
+
+        result, detected = processor._detect_card_region(image)
+
+        assert detected is True
+        h, w = result.shape[:2]
+        assert 300 < w < 360, f"Width {w} not in expected range"
+        assert 430 < h < 490, f"Height {h} not in expected range"
+
+    def test_detect_card_perspective_warp(self):
+        """Carta inclinada (trapecio): el warp la rectifica a su frente.
+
+        Verificación: tras el warp, las 4 esquinas del resultado son parte
+        de la carta (blanco); en el original, las esquinas del bounding del
+        trapecio son fondo (negro).
+        """
+        processor = OCRProcessor()
+
+        image = np.zeros((700, 500, 3), dtype=np.uint8)
+        # Trapecio: base inferior más ancha que la superior (perspectiva)
+        trapezoid = np.array(
+            [[[120, 100], [380, 100], [460, 620], [40, 620]]], dtype=np.int32,
+        )
+        cv2.fillPoly(image, trapezoid, (255, 255, 255))
+
+        result, detected = processor._detect_card_region(image)
+
+        assert detected is True
+        h, w = result.shape[:2]
+        # Las 4 esquinas del crop rectificado son carta (blanco)
+        assert result[2, 2].mean() > 200, "esquina TL no es carta"
+        assert result[2, w - 3].mean() > 200, "esquina TR no es carta"
+        assert result[h - 3, 2].mean() > 200, "esquina BL no es carta"
+        assert result[h - 3, w - 3].mean() > 200, "esquina BR no es carta"
+        # ...y el frente quedó rectangular: columnas del medio llenas de carta
+        assert result[:, w // 2].mean() > 200
+
+    def test_client_card_quad_warp_direct(self):
+        """card_quad del cliente: warp directo sin pasar por Canny.
+
+        Imagen gris uniforme (sin contornos propios detectables): solo el
+        quad del cliente puede producir el recorte.
+        """
+        processor = OCRProcessor()
+
+        image = np.full((600, 400, 3), 128, dtype=np.uint8)
+        card_quad = [[50, 60], [350, 60], [350, 540], [50, 540]]
+
+        result, detected = processor._detect_card_region(image, card_quad=card_quad)
+
+        assert detected is True
+        h, w = result.shape[:2]
+        assert w == 300, f"Width {w} != 300"
+        assert h == 480, f"Height {h} != 480"
+
+    def test_client_card_quad_invalid_falls_back(self):
+        """Quad del cliente inválido (área < 15%): cae a detección propia.
+
+        La imagen no tiene contornos → frame completo + detected=False.
+        """
+        processor = OCRProcessor()
+
+        image = np.full((600, 400, 3), 128, dtype=np.uint8)
+        card_quad = [[10, 10], [60, 10], [60, 80], [10, 80]]
+
+        result, detected = processor._detect_card_region(image, card_quad=card_quad)
+
+        assert result.shape == image.shape
+        assert detected is False
 
 
 class TestBuildFooterText:

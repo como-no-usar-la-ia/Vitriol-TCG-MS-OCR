@@ -48,9 +48,14 @@ _CANNY_LOW_THRESHOLD = 50
 _CANNY_HIGH_THRESHOLD = 150
 _DILATE_KERNEL_SIZE = (3, 3)
 _CONTOUR_APPROX_EPSILON = 0.02
-_CARD_ASPECT_MIN = 0.5
-_CARD_ASPECT_MAX = 0.95
-_CARD_MIN_AREA_RATIO = 0.80
+
+# Aspect objetivo de una carta (63x88mm): ancla del score de selección
+# de contorno. Gates de área/aspect viven en Settings (tuneo sin rebuild).
+_CARD_TARGET_ASPECT = 5.0 / 7.0
+# Piso de contorno para ser candidato (por debajo: ruido, no carta)
+_CONTOUR_MIN_AREA_RATIO = 0.10
+# Lado mínimo (px) del warp destino: quads degenerados no tienen texto legible
+_MIN_WARP_DIM = 32
 
 # CLAHE
 _CLAHE_CLIP_LIMIT = 2.0
@@ -206,6 +211,83 @@ def _filter_name_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, 
     return filtered
 
 
+# --- Geometría de quads (detección/rectificación de la carta) ---
+
+
+def _order_corners_clockwise(quad: np.ndarray) -> np.ndarray | None:
+    """Ordenar 4 puntos en sentido perimetral (horario) o None si no es convexo.
+
+    El sort por ángulo respecto al centroide es orden perimetral solo para
+    cuadriláteros convexos; el test de cross products consecutivos descarta
+    quads degenerados (un vértice dentro del triángulo de los otros tres).
+    """
+    center = quad.mean(axis=0)
+    angles = np.arctan2(quad[:, 1] - center[1], quad[:, 0] - center[0])
+    ordered = quad[np.argsort(angles)].astype(np.float32)
+    crosses = []
+    for i in range(4):
+        a = ordered[i]
+        b = ordered[(i + 1) % 4]
+        c = ordered[(i + 2) % 4]
+        v1 = b - a
+        v2 = c - b
+        crosses.append(float(v1[0] * v2[1] - v1[1] * v2[0]))
+    if all(cr > 0 for cr in crosses) or all(cr < 0 for cr in crosses):
+        return ordered
+    return None
+
+
+def _corners_tl_br(quad_perimeter: np.ndarray) -> np.ndarray:
+    """Reordenar un quad perimetral como [TL, TR, BR, BL].
+
+    Suma x+y mínima = TL, máxima = BR; diferencia y-x mínima = TR, máxima = BL.
+    """
+    sums = quad_perimeter.sum(axis=1)
+    diffs = quad_perimeter[:, 1] - quad_perimeter[:, 0]
+    return np.array(
+        [
+            quad_perimeter[np.argmin(sums)],
+            quad_perimeter[np.argmin(diffs)],
+            quad_perimeter[np.argmax(sums)],
+            quad_perimeter[np.argmax(diffs)],
+        ],
+        dtype=np.float32,
+    )
+
+
+def _quad_dimensions(quad_perimeter: np.ndarray) -> tuple[float, float]:
+    """(ancho, alto) del quad como promedio de lados opuestos (invariante a rotación)."""
+    tl, tr, br, bl = _corners_tl_br(quad_perimeter)
+    width = (np.linalg.norm(br - bl) + np.linalg.norm(tr - tl)) / 2.0
+    height = (np.linalg.norm(tr - br) + np.linalg.norm(tl - bl)) / 2.0
+    return float(width), float(height)
+
+
+def _quad_area(quad: np.ndarray) -> float:
+    """Área del polígono (shoelace) — más fiel que el bounding rect con perspectiva."""
+    x = quad[:, 0]
+    y = quad[:, 1]
+    return 0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+
+
+def _warp_perspective(image: np.ndarray, quad: np.ndarray) -> np.ndarray | None:
+    """Rectificar el quad a su frente (four-point transform).
+
+    El destino usa el promedio de lados opuestos: conserva la escala real de
+    la carta y deja los crops porcentuales (top/bottom) alineados por
+    construcción sin forzar un ratio fijo.
+    """
+    width, height = _quad_dimensions(quad)
+    if width < _MIN_WARP_DIM or height < _MIN_WARP_DIM:
+        return None
+    w, h = int(round(width)), int(round(height))
+    dst = np.array(
+        [[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], dtype=np.float32,
+    )
+    matrix = cv2.getPerspectiveTransform(_corners_tl_br(quad), dst)
+    return cv2.warpPerspective(image, matrix, (w, h))
+
+
 class OCRProcessor:
     """OCR processor con Tesseract (primario) y RapidOCR (fallback)."""
 
@@ -334,6 +416,7 @@ class OCRProcessor:
         image_bytes: bytes,
         region: str = "auto",
         game: str | None = None,
+        card_quad: list[list[float]] | None = None,
     ) -> dict[str, Any]:
         """Extract text from an image.
 
@@ -341,6 +424,9 @@ class OCRProcessor:
             image_bytes: Raw image bytes (JPEG, PNG, etc.)
             region: Region to focus on ("top", "bottom", "full", "auto")
             game: Game identifier ("mtg", "lairen", etc.) for game-specific parsing
+            card_quad: Opcional. 4 puntos [x, y] del contorno de la carta en
+                píxeles de la imagen enviada (detección on-device del cliente).
+                Solo aplica en region="auto"; el cliente viejo no lo manda.
 
         Returns:
             Dict with:
@@ -349,6 +435,8 @@ class OCRProcessor:
                 - candidates: List of all text candidates
                 - dimensions: Original image dimensions (width, height)
                 - set_info: Set information (only when region="auto")
+                - card_detected: True si la carta fue localizada y recortada
+                  (por quad del cliente o detección propia)
 
         """
         # Run CPU-bound processing in thread pool
@@ -359,6 +447,7 @@ class OCRProcessor:
             image_bytes,
             region,
             game,
+            card_quad,
         )
 
     def _extract_text_sync(
@@ -366,6 +455,7 @@ class OCRProcessor:
         image_bytes: bytes,
         region: str,
         game: str | None = None,
+        card_quad: list[list[float]] | None = None,
     ) -> dict[str, Any]:
         """Synchronous text extraction (runs in thread pool)."""
         self._ensure_initialized()
@@ -382,7 +472,9 @@ class OCRProcessor:
 
         # Handle multi-region (auto) mode
         if region == "auto":
-            return self._extract_multi_region(image, dimensions, game=game)
+            return self._extract_multi_region(
+                image, dimensions, game=game, card_quad=card_quad,
+            )
 
         # Single region processing
         processed_image = self._preprocess(image, region)
@@ -423,15 +515,89 @@ class OCRProcessor:
 
         return response
 
-    def _detect_card_region(self, image: np.ndarray) -> np.ndarray:
-        """Detectar bordes de la carta y recortar al área de la carta.
+    def _detect_card_region(
+        self,
+        image: np.ndarray,
+        card_quad: list[list[float]] | None = None,
+    ) -> tuple[np.ndarray, bool]:
+        """Detectar la carta y recortarla rectificada a su frente.
 
-        Usa detección de bordes y análisis de contornos para encontrar la región
-        rectangular más grande en la imagen (la carta).
+        Orden de confianza:
+        1. card_quad del cliente (detección on-device con OpenCV): warp directo.
+        2. Contornos propios (Canny): mejor candidato por score área·cercanía
+           al aspect de carta, rectificado con warpPerspective.
+        3. Nada valida → imagen completa (fail-safe histórico: los crops
+           porcentuales caen sobre el frame, no sobre la carta).
+
+        Telemetría card_detection(source, area_ratio) para métricas VIT-103.
+
+        Returns:
+            (imagen recortada/rectificada o frame completo, card_detected)
         """
         height, width = image.shape[:2]
         image_area = height * width
 
+        if card_quad is not None:
+            client_quad = np.array(card_quad, dtype=np.float32)
+            area_ratio = (
+                _quad_area(client_quad) / image_area if client_quad.size == 8 else 0.0
+            )
+            warped = self._warp_client_quad(image, client_quad, image_area)
+            if warped is not None:
+                logger.info(
+                    "card_detection source=client area_ratio=%.2f", area_ratio,
+                )
+                return warped, True
+            logger.info(
+                "card_detection source=client_rejected area_ratio=%.2f", area_ratio,
+            )
+
+        quad = self._find_card_quad(image, image_area)
+        if quad is not None:
+            warped = _warp_perspective(image, quad)
+            if warped is not None:
+                area_ratio = _quad_area(quad) / image_area
+                logger.info(
+                    "card_detection source=server area_ratio=%.2f", area_ratio,
+                )
+                return warped, True
+
+        logger.info("card_detection source=none")
+        return image, False
+
+    def _warp_client_quad(
+        self,
+        image: np.ndarray,
+        quad: np.ndarray,
+        image_area: int,
+    ) -> np.ndarray | None:
+        """Warp directo del quad reportado por el cliente (fuente más confiable).
+
+        Validación defensiva (convexidad, área, aspect): un quad desalineado
+        empeora el crop en vez de mejorarlo, así que ante la duda se rechaza
+        y cae a la detección propia.
+        """
+        if quad.shape != (4, 2):
+            return None
+        ordered = _order_corners_clockwise(quad)
+        if ordered is None:
+            return None
+        if _quad_area(ordered) < image_area * 0.15:
+            return None
+        width, height = _quad_dimensions(ordered)
+        if height <= 0:
+            return None
+        aspect = width / height
+        if not settings.card_aspect_min <= aspect <= settings.card_aspect_max:
+            return None
+        return _warp_perspective(image, ordered)
+
+    def _find_card_quad(self, image: np.ndarray, image_area: int) -> np.ndarray | None:
+        """Mejor cuadrilátero-candidato a carta por contornos (orden perimetral).
+
+        Score = área relativa × (1 - error de aspect vs carta real): gana el
+        contorno grande Y con proporción de carta, no solo el más grande.
+        """
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         blurred = cv2.GaussianBlur(gray, (5, 5), 0)
         edges = cv2.Canny(blurred, _CANNY_LOW_THRESHOLD, _CANNY_HIGH_THRESHOLD)
@@ -441,29 +607,45 @@ class OCRProcessor:
 
         contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-        best_contour = None
-        max_area = 0.0
+        best_quad: np.ndarray | None = None
+        best_score = 0.0
         for contour in contours:
-            area = cv2.contourArea(contour)
-            if area < image_area * 0.1:
+            if cv2.contourArea(contour) < image_area * _CONTOUR_MIN_AREA_RATIO:
                 continue
-            if area > max_area:
-                peri = cv2.arcLength(contour, True)
-                approx = cv2.approxPolyDP(contour, _CONTOUR_APPROX_EPSILON * peri, True)
-                if 4 <= len(approx) <= 6:
-                    max_area = area
-                    best_contour = approx
+            peri = cv2.arcLength(contour, True)
+            approx = cv2.approxPolyDP(contour, _CONTOUR_APPROX_EPSILON * peri, True)
+            if not 4 <= len(approx) <= 6:
+                continue
+            quad = self._quad_from_approx(approx)
+            if quad is None:
+                continue
+            width, height = _quad_dimensions(quad)
+            if height <= 0:
+                continue
+            aspect = width / height
+            area_ratio = _quad_area(quad) / image_area
+            if not settings.card_aspect_min <= aspect <= settings.card_aspect_max:
+                continue
+            if area_ratio < settings.card_min_area_ratio:
+                continue
+            aspect_error = abs(aspect - _CARD_TARGET_ASPECT) / _CARD_TARGET_ASPECT
+            score = area_ratio * max(0.0, 1.0 - aspect_error)
+            if score > best_score:
+                best_score = score
+                best_quad = quad
+        return best_quad
 
-        if best_contour is not None:
-            x, y, w, h = cv2.boundingRect(best_contour)
-            aspect = w / h if h > 0 else 0
-            contour_area = w * h
-            if _CARD_ASPECT_MIN <= aspect <= _CARD_ASPECT_MAX and contour_area >= image_area * _CARD_MIN_AREA_RATIO:
-                logger.debug("Card detected: %dx%d at (%d,%d), aspect=%.2f", w, h, x, y, aspect)
-                return image[y:y+h, x:x+w]
+    @staticmethod
+    def _quad_from_approx(approx: np.ndarray) -> np.ndarray | None:
+        """Cuadrilátero en orden perimetral desde el polígono aproximado.
 
-        logger.debug("No card border detected, using full image")
-        return image
+        4 vértices: directo si es convexo. 5-6: minAreaRect — suficiente para
+        cartas con bordes levemente curvados que el approx no cierra en 4.
+        """
+        if len(approx) == 4:
+            return _order_corners_clockwise(approx.reshape(4, 2).astype(np.float32))
+        rect = cv2.minAreaRect(approx)
+        return _order_corners_clockwise(cv2.boxPoints(rect).astype(np.float32))
 
     def _enhance_image(self, image: np.ndarray) -> np.ndarray:
         """Aplicar resize + CLAHE a la imagen completa una sola vez.
@@ -508,14 +690,17 @@ class OCRProcessor:
         image: np.ndarray,
         dimensions: tuple[int, int],
         game: str | None = None,
+        card_quad: list[list[float]] | None = None,
     ) -> dict[str, Any]:
         """Extraer texto de múltiples regiones (top y bottom) en paralelo."""
         height, width = image.shape[:2]
         logger.debug("Processing image %dx%d with multi-region mode", width, height)
 
-        image = self._detect_card_region(image)
+        image, card_detected = self._detect_card_region(image, card_quad=card_quad)
         height, width = image.shape[:2]
-        logger.debug("After card detection: %dx%d", width, height)
+        logger.debug(
+            "After card detection: %dx%d (detected=%s)", width, height, card_detected,
+        )
 
         # CLAHE una sola vez sobre la imagen completa, luego cropear
         enhanced = self._enhance_image(image)
@@ -635,6 +820,7 @@ class OCRProcessor:
             "dimensions": dimensions,
             "set_info": set_info,
             "detected_language": detected_language,
+            "card_detected": card_detected,
         }
 
     def _preprocess(self, image: np.ndarray, region: str) -> np.ndarray:
