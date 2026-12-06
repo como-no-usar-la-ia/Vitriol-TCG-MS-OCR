@@ -87,3 +87,33 @@ dmypy.json
 *.tmp
 *.bak
 *.swp
+# >>> archivo-publico: reglas añadidas al publicar
+# El kit agencial deja marcadores y settings con credenciales dentro del repo
+.claude/
+# Entornos reales: solo los ejemplos con placeholders van al repo
+.env
+.env.*
+!.env.example
+# Claves, certificados y material de firma
+*.pem
+*.key
+*.crt
+*.jks
+*.keystore
+*.p12
+key.properties
+google-services.json
+# Túneles y TLS del entorno real
+tunnel/
+nginx/ssl/
+# Registros, volcados de base y grabaciones
+*.log
+backups/
+*.sql.gz
+*.dump
+*.mp4
+# Entornos y cachés de Python
+__pycache__/
+*.pyc
+.venv/
+# <<< archivo-publico
